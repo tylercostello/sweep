@@ -1,4 +1,4 @@
-//! Sweep rules engine (common Indian rules, 4 players, partners sit opposite).
+//! Sweep rules engine (standard rules, 4 players, partners sit opposite).
 //!
 //! Seats: 0 = You (bottom), 1 = Right, 2 = Partner (top), 3 = Left.
 //! Play goes 0 -> 1 -> 2 -> 3 (counter-clockwise around the table).

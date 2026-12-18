@@ -928,7 +928,7 @@ impl Ui {
 
     fn render_home(&self) -> String {
         let mut s = String::new();
-        s += r#"<div class="home"><div class="brand"><div class="logo">♠&#xFE0E;</div><h1>Sweep</h1><p class="sub">Indian card game · 4 players · you &amp; your partner vs two CPUs</p></div>"#;
+        s += r#"<div class="home"><div class="brand"><div class="logo">♠&#xFE0E;</div><h1>Sweep</h1><p class="sub">Team card game · 4 players · you &amp; your partner vs two CPUs</p></div>"#;
         if let Some(g) = &self.game {
             if g.phase != Phase::GameOver {
                 s += &format!(

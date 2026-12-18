@@ -1,9 +1,9 @@
 # Sweep — practice game
 
-A browser version of **Sweep** (also called Seep), the Indian team card game, for practising against the computer.
+A browser version of **Sweep** (also called Seep), the team card game, for practising against the computer.
 
 - 4 players in 2 teams: **you + your partner** (top, always plays on Hard) vs **Left + Right** (CPU, Easy or Hard)
-- Common Indian rules: bidding 9–K, houses (build, cement/fix, raise), Sweep = 50, spades / aces / 10♦ = 100 points per deal
+- Standard rules: bidding 9–K, houses (build, cement/fix, raise), Sweep = 50, spades / aces / 10♦ = 100 points per deal
 - Opponents on **Easy**, **Hard** or **Expert**; your partner always plays at Expert level
 - Play one deal, or keep going until a team leads by 100
 - **Coach (learning mode):** every move you make is rated (★ Best, Excellent, Good, ?! Inaccuracy, ? Mistake, ?? Blunder) with a plain-English explanation of what it did, what it left for the next player, and what the best move was. After a mistake the game pauses so you can **Take back** and try again. Each deal ends with your accuracy and the moves to learn from.

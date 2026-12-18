@@ -1,4 +1,4 @@
-//! Sweep — Indian card game for 4 players in 2 teams, in Rust compiled to WebAssembly.
+//! Sweep — card game for 4 players in 2 teams, in Rust compiled to WebAssembly.
 
 pub mod ai;
 pub mod cards;

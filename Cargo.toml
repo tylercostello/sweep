@@ -2,7 +2,7 @@
 name = "sweep"
 version = "1.0.0"
 edition = "2021"
-description = "Sweep - a 4-player Indian card game in Rust + WebAssembly"
+description = "Sweep - a 4-player team card game in Rust + WebAssembly"
 license = "MIT"
 
 [lib]
