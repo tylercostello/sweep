@@ -1,6 +1,6 @@
 //! CPU players. Easy = greedy with frequent random mistakes.
 //! Hard = one-move look-ahead that counts unseen cards and estimates what the next
-//! opponent can capture (especially a Seep/sweep) after each candidate move.
+//! opponent can capture (especially a sweep) after each candidate move.
 
 use crate::cards::*;
 use crate::game::*;
@@ -11,6 +11,12 @@ pub fn choose_bid(g: &Game, diff: Difficulty, rng: &mut Rng) -> u8 {
     if diff == Difficulty::Easy {
         return opts[rng.below(opts.len())];
     }
+    best_bid(g)
+}
+
+/// The bid a strong player would usually choose, used by Hard/Expert and the coach.
+pub fn best_bid(g: &Game) -> u8 {
+    let opts = g.bid_options();
     let hand = &g.hands[g.bidder];
     let mut best = opts[0];
     let mut best_s = f64::MIN;
@@ -27,7 +33,7 @@ pub fn choose_bid(g: &Game, diff: Difficulty, rng: &mut Rng) -> u8 {
 }
 
 /// For player p: how many of each rank are not visible to them, and the total unseen.
-fn unseen(g: &Game, p: usize) -> ([u32; 14], u32) {
+pub fn unseen(g: &Game, p: usize) -> ([u32; 14], u32) {
     let mut known = [0u32; 14];
     let mut add = |c: &Card| known[c.rank() as usize] += 1;
     g.hands[p].iter().for_each(&mut add);
@@ -44,7 +50,7 @@ fn unseen(g: &Game, p: usize) -> ([u32; 14], u32) {
 }
 
 /// Probability a hand of `h` random unseen cards contains at least one of `k` cards.
-fn p_has(k: u32, total: u32, h: u32) -> f64 {
+pub fn p_has(k: u32, total: u32, h: u32) -> f64 {
     if k == 0 || h == 0 {
         return 0.0;
     }
@@ -59,7 +65,7 @@ fn p_has(k: u32, total: u32, h: u32) -> f64 {
 }
 
 /// Expected points the player at `seat` could take from this table on their move.
-fn threat(g: &Game, seat: usize, probs: &[f64; 14], last_play: bool) -> f64 {
+pub fn threat(g: &Game, seat: usize, probs: &[f64; 14], last_play: bool) -> f64 {
     let mut opts: Vec<(f64, f64)> = vec![];
     for u in 1..=13u8 {
         let p = probs[u as usize];
@@ -93,7 +99,7 @@ fn threat(g: &Game, seat: usize, probs: &[f64; 14], last_play: bool) -> f64 {
     e
 }
 
-fn evaluate(g: &Game, p: usize, mv: &Move, probs: &[f64; 14]) -> f64 {
+pub fn evaluate(g: &Game, p: usize, mv: &Move, probs: &[f64; 14]) -> f64 {
     let me = team(p);
     let mut sim = g.clone();
     sim.apply_unchecked(p, mv);
@@ -187,17 +193,13 @@ pub fn choose_move(g: &Game, p: usize, diff: Difficulty, rng: &mut Rng) -> Move 
         return moves[best].clone();
     }
 
-    // Hard
-    let (u, total) = unseen(g, p);
-    let opp_hand = if g.first_move_pending {
-        12
-    } else {
-        g.hands[(p + 1) % 4].len() as u32
-    };
-    let mut probs = [0.0f64; 14];
-    for r in 1..=13 {
-        probs[r] = p_has(u[r], total, opp_hand);
+    if diff == Difficulty::Expert {
+        let a = crate::expert::analyze(g, p, rng, crate::expert::Budget::cpu(), None);
+        return a.best_move().clone();
     }
+
+    // Hard
+    let probs = opp_probs(g, p);
     let mut best = 0;
     let mut best_s = f64::MIN;
     for (i, m) in moves.iter().enumerate() {
@@ -208,4 +210,31 @@ pub fn choose_move(g: &Game, p: usize, diff: Difficulty, rng: &mut Rng) -> Move 
         }
     }
     moves[best].clone()
+}
+
+/// Chance (from p's point of view) that the next player holds at least one card of each rank.
+pub fn opp_probs(g: &Game, p: usize) -> [f64; 14] {
+    let (u, total) = unseen(g, p);
+    let opp_hand = if g.first_move_pending {
+        12
+    } else {
+        g.hands[(p + 1) % 4].len() as u32
+    };
+    let mut probs = [0.0f64; 14];
+    for r in 1..=13 {
+        probs[r] = p_has(u[r], total, opp_hand);
+    }
+    probs
+}
+
+/// Heuristic (Hard) score of every legal move.
+pub fn hard_scores(g: &Game, p: usize) -> Vec<(Move, f64)> {
+    let probs = opp_probs(g, p);
+    generate(g, p)
+        .into_iter()
+        .map(|m| {
+            let s = evaluate(g, p, &m, &probs);
+            (m, s)
+        })
+        .collect()
 }

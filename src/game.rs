@@ -1,4 +1,4 @@
-//! Seep rules engine (common Indian rules, 4 players, partners sit opposite).
+//! Sweep rules engine (common Indian rules, 4 players, partners sit opposite).
 //!
 //! Seats: 0 = You (bottom), 1 = Right, 2 = Partner (top), 3 = Left.
 //! Play goes 0 -> 1 -> 2 -> 3 (counter-clockwise around the table).
@@ -18,6 +18,17 @@ pub fn team(p: usize) -> usize {
 pub enum Difficulty {
     Easy,
     Hard,
+    Expert,
+}
+
+impl Difficulty {
+    pub fn name(self) -> &'static str {
+        match self {
+            Difficulty::Easy => "Easy",
+            Difficulty::Hard => "Hard",
+            Difficulty::Expert => "Expert",
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -130,6 +141,21 @@ pub struct Game {
     pub log: Vec<Event>,
     /// Card ids that are "new" on the table after the last move (for highlighting).
     pub fresh: Vec<Card>,
+    /// Number of moves played in the whole game (identifies a position).
+    #[serde(default)]
+    pub plies: u32,
+    /// Learning mode: the coach rates your moves.
+    #[serde(default)]
+    pub coach: bool,
+    /// Coach reviews of your moves.
+    #[serde(default)]
+    pub reviews: Vec<crate::coach::Review>,
+    /// Last deal whose coach stats were added to the progress record.
+    #[serde(default)]
+    pub stats_recorded: u32,
+    /// Simulation copy used by the CPU look-ahead (no logging).
+    #[serde(skip)]
+    pub sim: bool,
 }
 
 impl Game {
@@ -161,6 +187,11 @@ impl Game {
             results: vec![],
             log: vec![],
             fresh: vec![],
+            plies: 0,
+            coach: false,
+            reviews: vec![],
+            stats_recorded: 0,
+            sim: false,
         };
         g.start_deal();
         g
@@ -168,13 +199,16 @@ impl Game {
 
     pub fn difficulty_of(&self, seat: usize) -> Difficulty {
         if seat == 2 {
-            Difficulty::Hard
+            Difficulty::Expert
         } else {
             self.opponents
         }
     }
 
     fn push_log(&mut self, seat: usize, text: String, cards: Vec<Card>, sweep: bool) {
+        if self.sim {
+            return;
+        }
         self.log.push(Event {
             seat,
             text,
@@ -460,6 +494,7 @@ impl Game {
 
     /// Apply a move that is known to be legal (used by the CPU's look-ahead).
     pub fn apply_unchecked(&mut self, p: usize, mv: &Move) {
+        self.plies += 1;
         let card = mv.card();
         self.hands[p].retain(|&c| c != card);
         let take_loose = |g: &mut Game, l: &Vec<Card>| {
@@ -502,7 +537,7 @@ impl Game {
                     } else {
                         String::new()
                     },
-                    if sweep { " — SEEP! +50" } else { "" }
+                    if sweep { " — SWEEP! +50" } else { "" }
                 );
                 self.push_log(p, t, got.clone(), sweep);
                 self.captured[team(p)].extend(got);

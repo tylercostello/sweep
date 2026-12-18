@@ -1,8 +1,11 @@
-//! Seep (Sweep) — Indian card game for 4 players in 2 teams, in Rust compiled to WebAssembly.
+//! Sweep — Indian card game for 4 players in 2 teams, in Rust compiled to WebAssembly.
 
 pub mod ai;
 pub mod cards;
+pub mod coach;
+pub mod expert;
 pub mod game;
+pub mod lessons;
 pub mod moves;
 pub mod platform;
 pub mod ui;

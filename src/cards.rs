@@ -17,7 +17,7 @@ impl Card {
     pub fn suit(self) -> u8 {
         self.0 / 13
     }
-    /// Seep value: A=1, 2..10, J=11, Q=12, K=13.
+    /// Sweep value: A=1, 2..10, J=11, Q=12, K=13.
     pub fn rank(self) -> u8 {
         self.0 % 13 + 1
     }

@@ -1,11 +1,16 @@
-# Seep (Sweep) — practice game
+# Sweep — practice game
 
-A browser version of **Seep / Sweep**, the Indian team card game, for practising against the computer.
+A browser version of **Sweep** (also called Seep), the Indian team card game, for practising against the computer.
 
 - 4 players in 2 teams: **you + your partner** (top, always plays on Hard) vs **Left + Right** (CPU, Easy or Hard)
-- Common Indian rules: bidding 9–K, houses (build, cement/fix, raise), Seep = 50, spades / aces / 10♦ = 100 points per deal
+- Common Indian rules: bidding 9–K, houses (build, cement/fix, raise), Sweep = 50, spades / aces / 10♦ = 100 points per deal
+- Opponents on **Easy**, **Hard** or **Expert**; your partner always plays at Expert level
 - Play one deal, or keep going until a team leads by 100
-- 💡 **Hint** button shows what a strong player would do, and illegal moves explain the rule you broke — handy for learning
+- **Coach (learning mode):** every move you make is rated (★ Best, Excellent, Good, ?! Inaccuracy, ? Mistake, ?? Blunder) with a plain-English explanation of what it did, what it left for the next player, and what the best move was. After a mistake the game pauses so you can **Take back** and try again. Each deal ends with your accuracy and the moves to learn from.
+- **💡 Hints in three steps:** a nudge, then the card to play, then the full move with reasons
+- **Lessons** (7 short ones) and **Puzzles**: positions from real games where one move is clearly best, with themes like *Find the Sweep* and *Avoid the Sweep trap*
+- **Progress:** accuracy per deal, puzzle streaks, lessons done
+- Illegal moves explain the rule you broke
 - Every move is saved in the browser (localStorage). Refresh or close the tab and it reopens where you left off; older games are under **☰ Games**
 - Works on iPhone and desktop. On iPhone, Share → **Add to Home Screen** gives it a full-screen app icon
 
@@ -13,17 +18,17 @@ Everything (rules, CPU players, rendering, saving) is written in Rust and compil
 
 ## Put it on GitHub Pages (free)
 
-1. Create a new repository on GitHub (public, e.g. `seep`).
+1. Create a new repository on GitHub (public, e.g. `sweep`).
 2. Upload everything in this folder to it (keep the `.github` folder — it holds the build script). From a terminal:
    ```sh
-   git init && git add . && git commit -m "Seep"
+   git init && git add . && git commit -m "Sweep"
    git branch -M main
-   git remote add origin https://github.com/<you>/seep.git
+   git remote add origin https://github.com/<you>/sweep.git
    git push -u origin main
    ```
 3. On GitHub: **Settings → Pages → Build and deployment → Source: GitHub Actions**.
 4. Open the **Actions** tab; the "Build and deploy" run takes about 3–4 minutes the first time (later runs are faster).
-5. Play at `https://<you>.github.io/seep/`.
+5. Play at `https://<you>.github.io/sweep/`.
 
 Any later push to `main` rebuilds and republishes automatically.
 
@@ -46,9 +51,12 @@ cd web && python3 -m http.server 8000   # open http://localhost:8000
 | File | What it does |
 |---|---|
 | `src/cards.rs` | Cards, points, shuffling RNG |
-| `src/game.rs` | Rules: deal, bid, capture / build / cement / raise / throw, Seep, scoring |
+| `src/game.rs` | Rules: deal, bid, capture / build / cement / raise / throw, Sweep, scoring |
 | `src/moves.rs` | Legal-move generator |
-| `src/ai.rs` | CPU players (Easy: greedy + mistakes; Hard: counts unseen cards, avoids giving away Seeps) |
+| `src/ai.rs` | CPU players (Easy: greedy + mistakes; Hard: counts unseen cards, avoids giving away Sweeps) |
+| `src/expert.rs` | Expert: deals the unseen cards at random many times, plays each candidate move out to the end of the deal, picks the best average |
+| `src/coach.rs` | Move grades, explanations, hints, progress |
+| `src/lessons.rs` | Lesson text |
 | `src/ui.rs` | Screens, tap handling, HTML rendering, saved games |
 | `src/platform.rs` | Browser time / random / localStorage |
 | `web/` | `index.html` shell and `style.css` (wood table) |
@@ -61,6 +69,6 @@ cd web && python3 -m http.server 8000   # open http://localhost:8000
 - **Build** a house of 9–K only if you keep a card of that value in hand. Adding a matching group **cements (fixes)** it. One house per value.
 - **Raise** an opponent's unfixed house to a higher value (≤ K) if you hold that value. You can't raise your own team's house.
 - You **can't throw** a loose card while you own a house on the table.
-- **Seep** (clear the table) = 50, except on the last play. Leftover cards go to the last player to capture.
+- **Sweep** (clear the table) = 50, except on the last play. Leftover cards go to the last player to capture.
 
 Play goes counter-clockwise: You → Right → Partner → Left.

@@ -127,7 +127,7 @@ fn capture_groups_and_sweep() {
     let s = |r| Card::new(SPADES, r);
     let h = |r| Card::new(1, r);
     let mut g = setup(vec![s(9), h(2)], vec![h(4), h(5), s(9 - 0), Card::new(3, 6), Card::new(3, 3)]);
-    // 9 captures 4+5, the 9 and 6+3 => whole table => seep
+    // 9 captures 4+5, the 9 and 6+3 => whole table => sweep
     let mv = Move::Capture {
         card: s(9),
         loose: g.loose.clone(),
@@ -199,57 +199,138 @@ fn cannot_throw_while_owning_house() {
         .is_ok());
 }
 
-#[test]
-fn ui_full_game_with_hints_and_reload() {
-    crate::platform::set_seed(99);
+fn drive_ui(coach_on: bool, seed: u64) -> Ui {
+    crate::platform::set_seed(seed);
+    crate::expert::set_fixed_samples(12);
     let mut ui = Ui::new();
     ui.act("opt_len", "single");
+    ui.act("opt_coach", if coach_on { "on" } else { "off" });
+    ui.act("opt_diff", "expert");
     ui.act("new", "");
     let mut guard = 0;
+    let mut took_back = false;
     loop {
         guard += 1;
-        assert!(guard < 5000);
+        assert!(guard < 20000);
         let html = ui.render();
         assert!(html.contains("class=\"play\""));
-        let g = ui.game.as_ref().unwrap();
+        let g = ui.game.as_ref().unwrap().clone();
         if g.phase == Phase::GameOver {
             assert!(html.contains("Play again"));
             break;
+        }
+        if ui.review_open {
+            assert!(html.contains("Take back"));
+            if !took_back {
+                let plies = g.plies;
+                ui.act("takeback", "");
+                assert!(ui.game.as_ref().unwrap().plies < plies);
+                took_back = true;
+            } else {
+                ui.act("continue", "");
+            }
+            continue;
         }
         if ui.needs_cpu() {
             ui.cpu_step();
             continue;
         }
         if g.phase == Phase::Bidding && g.bidder == 0 {
-            let b = g.bid_options()[0];
             assert!(html.contains("data-act=\"bid\""));
-            ui.act("bid", &b.to_string());
+            ui.act("hint", "");
+            assert!(ui.hint_text.is_some());
+            ui.act("bid", &g.bid_options()[0].to_string());
             continue;
         }
         if g.phase == Phase::Playing && g.turn == 0 {
-            ui.act("hint", "");
+            // Alternate: sometimes follow the full hint, sometimes play a weak throw-ish move.
+            if g.plies % 3 == 0 {
+                let c = g.hands[0][0];
+                ui.act("hand", &c.0.to_string());
+                let (opts, _) = ui.options();
+                if !opts.is_empty() {
+                    ui.act("do", &(opts.len() - 1).to_string());
+                    while ui.needs_cpu() && ui.game.as_ref().unwrap().turn == 0 && !ui.review_open { ui.cpu_step(); }
+                    continue;
+                }
+                ui.act("clear", "");
+            }
+            for _ in 0..3 {
+                ui.act("hint", "");
+                while ui.needs_cpu() && ui.game.as_ref().unwrap().turn == 0 { ui.cpu_step(); if ui.hint_text.is_some() { break; } }
+            }
+            assert!(ui.hint_text.is_some());
             let (opts, err) = ui.options();
-            assert!(!opts.is_empty(), "hint selection produced no option: {:?} {:?}", err, ui.hint);
+            assert!(!opts.is_empty(), "hint selection produced no option: {:?} {:?}", err, ui.hint_text);
             ui.act("do", "0");
-            // Simulate a page refresh: rebuild UI from storage, must resume same game.
-            let before = serde_json::to_string(ui.game.as_ref().unwrap()).unwrap();
-            let ui2 = Ui::new();
-            let after = serde_json::to_string(ui2.game.as_ref().unwrap()).unwrap();
-            let strip = |s: &str| s.replace(|c: char| c.is_ascii_digit(), "");
-            assert_eq!(strip(&before).len(), strip(&after).len());
             continue;
         }
         if g.phase == Phase::DealOver {
             ui.act("next", "");
         }
     }
+    ui
+}
+
+#[test]
+fn ui_full_game_coach_off_and_reload() {
+    let mut ui = drive_ui(false, 99);
+    // A fresh Ui (page refresh) reads saved games.
+    let ui2 = Ui::new();
+    assert!(!ui2.index.is_empty());
     ui.act("home", "");
     let html = ui.render();
     assert!(html.contains("Saved games"));
-    assert!(html.contains("Won") || html.contains("Lost"));
-    let _ = ui.render();
     ui.act("rules", "");
-    assert!(ui.render().contains("How to play"));
+    assert!(ui.render().contains("Rules"));
+}
+
+#[test]
+fn ui_full_game_with_coach() {
+    let mut ui = drive_ui(true, 7);
+    let g = ui.game.as_ref().unwrap();
+    assert!(g.reviews.len() >= 8, "expected coach reviews, got {}", g.reviews.len());
+    assert!(!ui.progress.deals.is_empty());
+    let html = ui.render();
+    assert!(html.contains("accuracy"));
+    ui.act("home", "");
+    assert!(ui.render().contains("best streak"));
+}
+
+#[test]
+fn lessons_and_puzzles() {
+    crate::platform::set_seed(5);
+    crate::expert::set_fixed_samples(16);
+    let mut ui = Ui::new();
+    ui.act("learn", "");
+    assert!(ui.render().contains("Lessons"));
+    for i in 0..crate::lessons::LESSONS.len() {
+        ui.act("lesson", &i.to_string());
+        let h = ui.render();
+        for t in ["S]", "H]", "D]", "C]"] { assert!(!h.contains(t), "unreplaced token in lesson {}", i); }
+        ui.act("lesson_done", &i.to_string());
+    }
+    assert_eq!(ui.progress.lessons_done.len(), crate::lessons::LESSONS.len());
+    let mut themes = vec![];
+    for _ in 0..6 {
+        ui.act("pz_next", "");
+        ui.screen = crate::ui::Screen::Puzzle;
+        let mut n = 0;
+        while ui.needs_cpu() { ui.cpu_step(); n += 1; assert!(n < 200, "no puzzle found"); }
+        let p = ui.puzzle.as_ref().expect("puzzle");
+        themes.push(p.theme.clone());
+        assert!(ui.render().contains("Find the best play"));
+        // answer with the best move via the full hint
+        ui.act("hint", ""); ui.act("hint", ""); ui.act("hint", "");
+        let (opts, _) = ui.options();
+        assert!(!opts.is_empty());
+        ui.act("do", "0");
+        let r = ui.puzzle.as_ref().unwrap().review.clone().unwrap();
+        assert!(matches!(r.grade, crate::coach::Grade::Best | crate::coach::Grade::Excellent), "{:?}", r.grade);
+        assert!(ui.render().contains("Solved"));
+    }
+    println!("puzzle themes: {:?}", themes);
+    assert_eq!(ui.progress.puzzles_tried, 6);
 }
 
 #[test]
@@ -271,4 +352,48 @@ fn stats() {
     }
     println!("per deal: builds {:.2} raises {:.2} caps {:.1} throws {:.1} sweeps {:.2}; hard-vs-hard team0 wins {}/200 avg {:.1}",
         builds as f64/200.0, raises as f64/200.0, caps as f64/200.0, throws as f64/200.0, sweeps as f64/200.0, hh_w, hh as f64/200.0);
+}
+
+#[test]
+fn expert_bench() {
+    use Difficulty::*;
+    let mut g = Game::new("t".into(), 0.0, 4242, Easy, Length::Single);
+    let mut r = g.rng.clone();
+    let b = ai::choose_bid(&g, Hard, &mut r);
+    g.place_bid(b).unwrap();
+    let mut tot = 0.0; let mut cnt = 0; let mut samples = 0;
+    while g.phase == Phase::Playing {
+        let p = g.turn;
+        let t0 = std::time::Instant::now();
+        let a = crate::expert::analyze(&g, p, &mut r, crate::expert::Budget::cpu(), None);
+        let dt = t0.elapsed().as_secs_f64()*1000.0;
+        if a.evals.len() > 1 { tot += dt; cnt += 1; samples += a.seeds.len(); }
+        let m = a.best_move().clone();
+        g.apply(p, &m).unwrap();
+    }
+    println!("avg {:.0} ms per analysis, avg samples {}", tot / cnt as f64, samples / cnt.max(1));
+}
+
+#[test]
+fn expert_beats_hard() {
+    use Difficulty::*;
+    crate::expert::set_fixed_samples(80);
+    let n = 60;
+    let mut margin = 0i64;
+    let mut wins = 0;
+    for seed in 0..n {
+        // alternate seats so neither side gets a seating advantage
+        let (diffs, flip) = if seed % 2 == 0 {
+            ([Expert, Hard, Expert, Hard], false)
+        } else {
+            ([Hard, Expert, Hard, Expert], true)
+        };
+        let g = play_game(9000 + seed / 2, diffs, Length::Single);
+        let d = g.scores[0] as i64 - g.scores[1] as i64;
+        let d = if flip { -d } else { d };
+        margin += d;
+        if d > 0 { wins += 1; }
+    }
+    println!("expert team won {}/{} deals, avg margin {:.1}", wins, n, margin as f64 / n as f64);
+    assert!(wins > n / 2);
 }

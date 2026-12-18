@@ -1,18 +1,24 @@
 //! Screen state, input handling and HTML rendering. The JS shell only injects the HTML
-//! returned by `render()` and forwards clicks on `[data-act]` elements to `act()`.
+//! returned by `render()`, forwards taps on `[data-act]` elements to `act()`, and calls
+//! `cpu_step()` after `cpu_delay()` ms whenever `needs_cpu()` is true (CPU turns and
+//! background work such as the coach's analysis).
 
 use crate::ai;
 use crate::cards::*;
+use crate::coach::{self, Grade, Progress, Review};
+use crate::expert::{self, equivalent, Analysis, Budget};
 use crate::game::*;
+use crate::lessons::{rich, LESSONS};
 use crate::platform::*;
 use serde::{Deserialize, Serialize};
 
-const KEY_INDEX: &str = "seep.v1.index";
-const KEY_CURRENT: &str = "seep.v1.current";
+const KEY_INDEX: &str = "sweep.v1.index";
+const KEY_CURRENT: &str = "sweep.v1.current";
+const KEY_PROGRESS: &str = "sweep.v1.progress";
 const MAX_SAVED: usize = 40;
 
 fn game_key(id: &str) -> String {
-    format!("seep.v1.game.{}", id)
+    format!("sweep.v1.game.{}", id)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -26,6 +32,8 @@ pub struct GameMeta {
     pub deal_no: u32,
     pub over: bool,
     pub winner: Option<usize>,
+    #[serde(default)]
+    pub coach: bool,
 }
 
 impl GameMeta {
@@ -40,6 +48,7 @@ impl GameMeta {
             deal_no: g.deal_no,
             over: g.phase == Phase::GameOver,
             winner: g.winner(),
+            coach: g.coach,
         }
     }
 }
@@ -49,22 +58,52 @@ pub enum Screen {
     Home,
     Play,
     Rules,
+    Learn,
+    Lesson(usize),
+    Puzzle,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Work {
+    None,
+    Grade(Move),
+    Hint(u8),
+    FindPuzzle,
+}
+
+pub struct Puzzle {
+    pub start: Game,
+    pub game: Game,
+    pub analysis: Analysis,
+    pub theme: String,
+    pub review: Option<Review>,
+    pub counted: bool,
 }
 
 pub struct Ui {
     pub screen: Screen,
     pub game: Option<Game>,
+    pub puzzle: Option<Puzzle>,
     pub sel_hand: Option<Card>,
     pub sel_loose: Vec<Card>,
     pub sel_houses: Vec<u8>,
     pub msg: Option<String>,
-    pub hint: Option<String>,
+    pub hint_level: u8,
+    pub hint_text: Option<String>,
+    pub analysis: Option<Analysis>,
+    work: Work,
+    undo: Option<(Game, usize)>,
+    pub review_open: bool,
+    pub review_expanded: bool,
     pub new_diff: Difficulty,
     pub new_len: Length,
+    pub new_coach: bool,
     pub confirm_delete: Option<String>,
     pub show_log: bool,
     pub index: Vec<GameMeta>,
     pub storage_ok: bool,
+    pub progress: Progress,
+    puzzle_seed: u64,
 }
 
 impl Default for Ui {
@@ -78,20 +117,33 @@ impl Ui {
         let index: Vec<GameMeta> = store_get(KEY_INDEX)
             .and_then(|s| serde_json::from_str(&s).ok())
             .unwrap_or_default();
+        let progress: Progress = store_get(KEY_PROGRESS)
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
         let mut ui = Ui {
             screen: Screen::Home,
             game: None,
+            puzzle: None,
             sel_hand: None,
             sel_loose: vec![],
             sel_houses: vec![],
             msg: None,
-            hint: None,
+            hint_level: 0,
+            hint_text: None,
+            analysis: None,
+            work: Work::None,
+            undo: None,
+            review_open: false,
+            review_expanded: false,
             new_diff: Difficulty::Easy,
             new_len: Length::Bazi,
+            new_coach: true,
             confirm_delete: None,
             show_log: false,
             index,
             storage_ok: true,
+            progress,
+            puzzle_seed: random_seed(),
         };
         // Resume the game that was open when the page was closed / refreshed.
         if let Some(id) = store_get(KEY_CURRENT) {
@@ -110,6 +162,10 @@ impl Ui {
     fn save(&mut self) {
         let Some(g) = self.game.as_mut() else { return };
         g.updated_ms = now_ms();
+        if g.reviews.len() > 400 {
+            let n = g.reviews.len() - 400;
+            g.reviews.drain(0..n);
+        }
         let json = serde_json::to_string(g).unwrap_or_default();
         let meta = GameMeta::of(g);
         let id = g.id.clone();
@@ -117,7 +173,6 @@ impl Ui {
         store_set(KEY_CURRENT, &id);
         self.index.retain(|m| m.id != id);
         self.index.insert(0, meta);
-        // Keep storage small: drop the oldest finished games first, then the oldest.
         while self.index.len() > MAX_SAVED {
             let pos = self
                 .index
@@ -135,12 +190,101 @@ impl Ui {
         store_set(KEY_INDEX, &s);
     }
 
+    fn save_progress(&mut self) {
+        let s = serde_json::to_string(&self.progress).unwrap_or_default();
+        store_set(KEY_PROGRESS, &s);
+    }
+
+    /// After a deal ends in a coached game, add its accuracy to the progress record.
+    fn record_deal_stats(&mut self) {
+        let Some(g) = self.game.as_mut() else { return };
+        if !g.coach || !matches!(g.phase, Phase::DealOver | Phase::GameOver) {
+            return;
+        }
+        if g.stats_recorded >= g.deal_no {
+            return;
+        }
+        g.stats_recorded = g.deal_no;
+        if let Some(d) = coach::deal_stat(&g.reviews, g.deal_no, now_ms()) {
+            self.progress.add_deal(d);
+            self.save_progress();
+        }
+    }
+
     fn clear_sel(&mut self) {
         self.sel_hand = None;
         self.sel_loose.clear();
         self.sel_houses.clear();
         self.msg = None;
-        self.hint = None;
+    }
+
+    fn reset_turn_state(&mut self) {
+        self.clear_sel();
+        self.hint_level = 0;
+        self.hint_text = None;
+    }
+
+    // ---------- which game is on screen ----------
+
+    fn in_puzzle(&self) -> bool {
+        self.screen == Screen::Puzzle
+    }
+
+    pub fn cur(&self) -> Option<&Game> {
+        if self.in_puzzle() {
+            self.puzzle.as_ref().map(|p| &p.game)
+        } else {
+            self.game.as_ref()
+        }
+    }
+
+    fn cur_analysis(&self) -> Option<&Analysis> {
+        if self.in_puzzle() {
+            return self.puzzle.as_ref().map(|p| &p.analysis);
+        }
+        let g = self.game.as_ref()?;
+        self.analysis
+            .as_ref()
+            .filter(|a| a.plies == g.plies && a.p == 0 && g.turn == 0)
+    }
+
+    fn analysis_stale(&self) -> bool {
+        match &self.game {
+            Some(g) => !self
+                .analysis
+                .as_ref()
+                .map(|a| a.plies == g.plies && a.p == 0)
+                .unwrap_or(false),
+            None => false,
+        }
+    }
+
+    fn my_turn(&self) -> bool {
+        if self.work != Work::None || self.review_open {
+            return false;
+        }
+        if self.in_puzzle() {
+            if let Some(p) = &self.puzzle {
+                return p.review.is_none() && p.game.phase == Phase::Playing && p.game.turn == 0;
+            }
+            return false;
+        }
+        self.game
+            .as_ref()
+            .map(|g| g.phase == Phase::Playing && g.turn == 0)
+            .unwrap_or(false)
+    }
+
+    fn ensure_analysis(&mut self) {
+        if !self.analysis_stale() {
+            return;
+        }
+        let g = self.game.as_ref().unwrap();
+        if g.phase != Phase::Playing || g.turn != 0 {
+            return;
+        }
+        let mut r = Rng::new(g.rng.state ^ (g.plies as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        self.analysis = Some(expert::analyze(g, 0, &mut r, Budget::coach(), None));
     }
 
     // ---------- input ----------
@@ -151,12 +295,39 @@ impl Ui {
                 self.screen = Screen::Home;
                 self.confirm_delete = None;
                 self.show_log = false;
+                if self.work == Work::FindPuzzle {
+                    self.work = Work::None;
+                }
                 if self.game.is_some() {
                     self.save();
                 }
                 store_remove(KEY_CURRENT);
             }
             "rules" => self.screen = Screen::Rules,
+            "learn" => {
+                self.screen = Screen::Learn;
+                if self.work == Work::FindPuzzle {
+                    self.work = Work::None;
+                }
+            }
+            "lesson" => {
+                let i: usize = arg.parse().unwrap_or(0);
+                if i < LESSONS.len() {
+                    self.screen = Screen::Lesson(i);
+                }
+            }
+            "lesson_done" => {
+                let i: usize = arg.parse().unwrap_or(0);
+                if !self.progress.lessons_done.contains(&(i as u8)) {
+                    self.progress.lessons_done.push(i as u8);
+                    self.save_progress();
+                }
+                self.screen = if i + 1 < LESSONS.len() {
+                    Screen::Lesson(i + 1)
+                } else {
+                    Screen::Learn
+                };
+            }
             "back" => {
                 self.screen = if self.game.is_some() {
                     Screen::Play
@@ -167,11 +338,16 @@ impl Ui {
                     store_set(KEY_CURRENT, &g.id.clone());
                 }
             }
+            "resume" => {
+                if self.game.is_some() {
+                    self.screen = Screen::Play;
+                }
+            }
             "opt_diff" => {
-                self.new_diff = if arg == "hard" {
-                    Difficulty::Hard
-                } else {
-                    Difficulty::Easy
+                self.new_diff = match arg {
+                    "hard" => Difficulty::Hard,
+                    "expert" => Difficulty::Expert,
+                    _ => Difficulty::Easy,
                 }
             }
             "opt_len" => {
@@ -181,12 +357,18 @@ impl Ui {
                     Length::Bazi
                 }
             }
+            "opt_coach" => self.new_coach = arg == "on",
             "new" => {
                 let now = now_ms();
                 let seed = random_seed();
                 let id = format!("{:x}{:04x}", now as u64, seed & 0xffff);
-                self.game = Some(Game::new(id, now, seed, self.new_diff, self.new_len));
-                self.clear_sel();
+                let mut g = Game::new(id, now, seed, self.new_diff, self.new_len);
+                g.coach = self.new_coach;
+                self.game = Some(g);
+                self.analysis = None;
+                self.undo = None;
+                self.review_open = false;
+                self.reset_turn_state();
                 self.show_log = false;
                 self.screen = Screen::Play;
                 self.save();
@@ -195,19 +377,30 @@ impl Ui {
                 if let Some(g) = &self.game {
                     self.new_diff = g.opponents;
                     self.new_len = g.length;
+                    self.new_coach = g.coach;
                 }
                 self.act("new", "");
             }
             "open" => {
                 if let Some(g) = load_game(arg) {
                     self.game = Some(g);
-                    self.clear_sel();
+                    self.analysis = None;
+                    self.undo = None;
+                    self.review_open = false;
+                    self.reset_turn_state();
                     self.show_log = false;
                     self.screen = Screen::Play;
                     store_set(KEY_CURRENT, arg);
                 } else {
                     self.index.retain(|m| m.id != arg);
                     self.save_index();
+                }
+            }
+            "toggle_coach" => {
+                if let Some(g) = self.game.as_mut() {
+                    g.coach = !g.coach;
+                    self.review_open = false;
+                    self.save();
                 }
             }
             "del" => self.confirm_delete = Some(arg.to_string()),
@@ -229,7 +422,7 @@ impl Ui {
                     if g.phase == Phase::Bidding && g.bidder == 0 {
                         match g.place_bid(v) {
                             Ok(()) => {
-                                self.clear_sel();
+                                self.reset_turn_state();
                                 self.save();
                             }
                             Err(e) => self.msg = Some(e),
@@ -242,7 +435,6 @@ impl Ui {
                     return;
                 }
                 let c = Card(arg.parse().unwrap_or(0));
-                self.hint = None;
                 self.msg = None;
                 if self.sel_hand == Some(c) {
                     self.sel_hand = None;
@@ -255,7 +447,6 @@ impl Ui {
                     return;
                 }
                 let c = Card(arg.parse().unwrap_or(0));
-                self.hint = None;
                 self.msg = None;
                 if let Some(i) = self.sel_loose.iter().position(|&x| x == c) {
                     self.sel_loose.remove(i);
@@ -268,7 +459,6 @@ impl Ui {
                     return;
                 }
                 let v: u8 = arg.parse().unwrap_or(0);
-                self.hint = None;
                 self.msg = None;
                 if let Some(i) = self.sel_houses.iter().position(|&x| x == v) {
                     self.sel_houses.remove(i);
@@ -280,33 +470,125 @@ impl Ui {
             "do" => {
                 let i: usize = arg.parse().unwrap_or(usize::MAX);
                 let (opts, _) = self.options();
-                if let Some((_, mv)) = opts.get(i).cloned() {
-                    if let Some(g) = self.game.as_mut() {
-                        match g.apply(0, &mv) {
-                            Ok(()) => {
-                                self.clear_sel();
-                                self.save();
-                            }
-                            Err(e) => self.msg = Some(e),
+                let Some((_, mv)) = opts.get(i).cloned() else { return };
+                if self.in_puzzle() {
+                    self.answer_puzzle(mv);
+                    return;
+                }
+                let coached = self.game.as_ref().map(|g| g.coach).unwrap_or(false);
+                if coached {
+                    // Grade first (may need a moment of analysis), then play it.
+                    self.work = Work::Grade(mv);
+                } else if let Some(g) = self.game.as_mut() {
+                    match g.apply(0, &mv) {
+                        Ok(()) => {
+                            self.reset_turn_state();
+                            self.record_deal_stats();
+                            self.save();
                         }
+                        Err(e) => self.msg = Some(e),
                     }
                 }
             }
             "hint" => {
+                let g = match self.cur() {
+                    Some(g) => g,
+                    None => return,
+                };
+                if g.phase == Phase::Bidding && g.bidder == 0 && !self.in_puzzle() {
+                    self.hint_text = Some(coach::bid_tip(g));
+                    self.hint_level = 3;
+                    return;
+                }
                 if !self.my_turn() {
                     return;
                 }
-                let g = self.game.as_ref().unwrap();
-                let mut r = g.rng.clone(); // don't disturb the game's RNG
-                let mv = ai::choose_move(g, 0, Difficulty::Hard, &mut r);
-                let text = describe(g, &mv);
-                let existing_house = match &mv {
-                    Move::Build { value, .. } => g.house(*value).is_some(),
-                    _ => false,
-                };
+                let level = (self.hint_level + 1).min(3);
+                if self.cur_analysis().is_some() {
+                    self.show_hint(level);
+                } else {
+                    self.work = Work::Hint(level);
+                }
+            }
+            "takeback" => {
+                if let Some((g0, n)) = self.undo.take() {
+                    let mut g0 = g0;
+                    g0.reviews.truncate(n);
+                    self.game = Some(g0);
+                    self.review_open = false;
+                    self.review_expanded = false;
+                    self.reset_turn_state();
+                    self.save();
+                }
+            }
+            "continue" => {
+                self.review_open = false;
+                self.review_expanded = false;
+                self.undo = None;
+            }
+            "why" => self.review_expanded = !self.review_expanded,
+            "next" => {
+                if let Some(g) = self.game.as_mut() {
+                    g.next_deal();
+                    self.reset_turn_state();
+                    self.undo = None;
+                    self.save();
+                }
+            }
+            "puzzles" => {
+                self.screen = Screen::Puzzle;
+                self.reset_turn_state();
+                let need = self.puzzle.as_ref().map(|p| p.review.is_some()).unwrap_or(true);
+                if need {
+                    self.puzzle = None;
+                    self.work = Work::FindPuzzle;
+                }
+            }
+            "pz_next" => {
+                self.puzzle = None;
+                self.reset_turn_state();
+                self.review_expanded = false;
+                self.work = Work::FindPuzzle;
+            }
+            "pz_retry" => {
+                if let Some(p) = self.puzzle.as_mut() {
+                    p.game = p.start.clone();
+                    p.review = None;
+                }
+                self.reset_turn_state();
+            }
+            "pz_answer" => {
+                if let Some(p) = self.puzzle.as_mut() {
+                    p.game = p.start.clone();
+                    p.review = None;
+                }
+                self.reset_turn_state();
+                self.show_hint(3);
+            }
+            _ => {}
+        }
+    }
+
+    fn show_hint(&mut self, level: u8) {
+        let Some(a) = self.cur_analysis().cloned() else { return };
+        let g = self.cur().unwrap().clone();
+        let best = a.best_move().clone();
+        self.hint_level = self.hint_level.max(level);
+        match level {
+            1 => self.hint_text = Some(coach::nudge(&g, &a)),
+            2 => {
                 self.clear_sel();
-                self.sel_hand = Some(mv.card());
-                match &mv {
+                self.sel_hand = Some(best.card());
+                self.hint_text = Some(format!(
+                    "{} Try your {}.",
+                    coach::nudge(&g, &a),
+                    best.card().label()
+                ));
+            }
+            _ => {
+                self.clear_sel();
+                self.sel_hand = Some(best.card());
+                match &best {
                     Move::Throw { .. } => {}
                     Move::Capture { loose, house, .. } => {
                         self.sel_loose = loose.clone();
@@ -314,7 +596,7 @@ impl Ui {
                     }
                     Move::Build { loose, value, .. } => {
                         self.sel_loose = loose.clone();
-                        if existing_house {
+                        if g.house(*value).is_some() {
                             self.sel_houses = vec![*value];
                         }
                     }
@@ -323,49 +605,94 @@ impl Ui {
                         self.sel_houses = vec![*from];
                     }
                 }
-                self.hint = Some(text);
+                let why = coach::reasons(&g, 0, &best);
+                self.hint_text = Some(format!(
+                    "Best: {}. {}",
+                    coach::describe(&g, &best),
+                    why.join(" ")
+                ));
             }
-            "next" => {
-                if let Some(g) = self.game.as_mut() {
-                    g.next_deal();
-                    self.clear_sel();
-                    self.save();
-                }
-            }
-            _ => {}
         }
     }
 
-    fn my_turn(&self) -> bool {
-        self.game
-            .as_ref()
-            .map(|g| g.phase == Phase::Playing && g.turn == 0)
-            .unwrap_or(false)
+    fn answer_puzzle(&mut self, mv: Move) {
+        let hints = self.hint_level;
+        let Some(p) = self.puzzle.as_mut() else { return };
+        p.analysis.add_move(&p.start, &mv);
+        let r = coach::make_review(&p.start, &p.analysis, &mv, hints);
+        let solved = matches!(r.grade, Grade::Best | Grade::Excellent);
+        let mut g = p.start.clone();
+        let _ = g.apply(0, &mv);
+        p.game = g;
+        p.review = Some(r);
+        let first = !p.counted;
+        p.counted = true;
+        self.review_expanded = true;
+        self.clear_sel();
+        if first {
+            self.progress.puzzle_result(solved && hints < 2);
+            self.save_progress();
+        }
     }
 
     pub fn needs_cpu(&self) -> bool {
-        if self.screen != Screen::Play || self.show_log {
+        if self.work != Work::None {
+            return true;
+        }
+        if self.screen != Screen::Play || self.show_log || self.review_open {
             return false;
         }
-        match self.game.as_ref().and_then(|g| g.actor()) {
-            Some(a) => a != 0,
+        let Some(g) = self.game.as_ref() else { return false };
+        match g.actor() {
+            Some(0) => g.coach && g.phase == Phase::Playing && self.analysis_stale(),
+            Some(_) => true,
             None => false,
         }
     }
 
     pub fn cpu_delay(&self) -> u32 {
+        if self.work != Work::None {
+            return 30;
+        }
         match &self.game {
             Some(g) if g.phase == Phase::Bidding => 900,
-            _ => 1100,
+            Some(g) if g.actor() == Some(0) => 60,
+            Some(g) => match g.actor().map(|a| g.difficulty_of(a)) {
+                Some(Difficulty::Expert) => 450,
+                _ => 1000,
+            },
+            None => 30,
         }
     }
 
     pub fn cpu_step(&mut self) {
+        let work = std::mem::replace(&mut self.work, Work::None);
+        match work {
+            Work::Grade(mv) => {
+                self.ensure_analysis();
+                self.grade_and_apply(mv);
+                return;
+            }
+            Work::Hint(level) => {
+                self.ensure_analysis();
+                self.show_hint(level);
+                return;
+            }
+            Work::FindPuzzle => {
+                self.find_puzzle_step();
+                return;
+            }
+            Work::None => {}
+        }
         if !self.needs_cpu() {
             return;
         }
         let g = self.game.as_mut().unwrap();
         let a = g.actor().unwrap();
+        if a == 0 {
+            self.ensure_analysis();
+            return;
+        }
         let diff = g.difficulty_of(a);
         let mut r = g.rng.clone();
         match g.phase {
@@ -378,20 +705,68 @@ impl Ui {
                 let mv = ai::choose_move(g, a, diff, &mut r);
                 g.rng = r;
                 if g.apply(a, &mv).is_err() {
-                    // Should never happen; fall back to any legal move so the game can't stall.
                     let m = crate::moves::generate(g, a)[0].clone();
                     g.apply_unchecked(a, &m);
                 }
             }
             _ => {}
         }
+        self.undo = None;
+        self.record_deal_stats();
         self.save();
+    }
+
+    fn grade_and_apply(&mut self, mv: Move) {
+        let hints = self.hint_level;
+        let Some(g) = self.game.as_ref() else { return };
+        let review = match self.analysis.as_mut() {
+            Some(a) if a.plies == g.plies => {
+                a.add_move(g, &mv);
+                Some(coach::make_review(g, a, &mv, hints))
+            }
+            _ => None,
+        };
+        let before = g.clone();
+        let g = self.game.as_mut().unwrap();
+        if let Err(e) = g.apply(0, &mv) {
+            self.msg = Some(e);
+            return;
+        }
+        self.undo = Some((before, g.reviews.len()));
+        let mut bad = false;
+        if let Some(r) = review {
+            bad = r.grade.is_bad();
+            g.reviews.push(r);
+        }
+        self.review_open = bad && g.phase == Phase::Playing;
+        self.review_expanded = self.review_open;
+        self.reset_turn_state();
+        self.record_deal_stats();
+        self.save();
+    }
+
+    fn find_puzzle_step(&mut self) {
+        let start = now_ms();
+        loop {
+            let seed = self.puzzle_seed;
+            self.puzzle_seed = Rng::new(seed).next_u64();
+            if let Some(p) = gen_puzzle(seed) {
+                self.puzzle = Some(p);
+                self.reset_turn_state();
+                self.review_expanded = false;
+                return;
+            }
+            if now_ms() - start > 700.0 {
+                self.work = Work::FindPuzzle; // keep looking on the next step
+                return;
+            }
+        }
     }
 
     /// Possible moves for the current selection (label, move) plus a rule explanation if none work.
     pub fn options(&self) -> (Vec<(String, Move)>, Option<String>) {
         let mut out = vec![];
-        let Some(g) = self.game.as_ref() else {
+        let Some(g) = self.cur() else {
             return (out, None);
         };
         let Some(card) = self.sel_hand else {
@@ -411,7 +786,11 @@ impl Ui {
             return (out, Some("Select only one house at a time".into()));
         }
         if !ls.is_empty() || !hs.is_empty() {
-            let n = ls.len() + hs.iter().map(|&h| g.house(h).map(|x| x.cards.len()).unwrap_or(0)).sum::<usize>();
+            let n = ls.len()
+                + hs
+                    .iter()
+                    .map(|&h| g.house(h).map(|x| x.cards.len()).unwrap_or(0))
+                    .sum::<usize>();
             cands.push((
                 format!("Capture {} card{}", n, if n == 1 { "" } else { "s" }),
                 Move::Capture {
@@ -469,7 +848,6 @@ impl Ui {
                 Err(e) => {
                     let is_build = matches!(mv, Move::Build { .. } | Move::Raise { .. });
                     if is_build {
-                        // Report the build error for the house value the cards actually add to.
                         let relevant = match &mv {
                             Move::Build { value, .. } => {
                                 hs.first() == Some(value) || v as u32 + lsum == *value as u32
@@ -486,7 +864,8 @@ impl Ui {
             }
         }
         let err = if out.is_empty() {
-            let looks_like_build = !hs.is_empty() && hs[0] != v || v as u32 + lsum >= 9 && lsum % v as u32 != 0;
+            let looks_like_build = (!hs.is_empty() && hs[0] != v)
+                || (v as u32 + lsum >= 9 && lsum % v as u32 != 0);
             if looks_like_build {
                 build_err.or(first_err)
             } else {
@@ -504,29 +883,87 @@ impl Ui {
         match self.screen {
             Screen::Home => self.render_home(),
             Screen::Rules => render_rules(self.game.is_some()),
+            Screen::Learn => self.render_learn(),
+            Screen::Lesson(i) => self.render_lesson(i),
+            Screen::Puzzle => self.render_puzzle(),
             Screen::Play => match &self.game {
-                Some(g) => self.render_play(g),
+                Some(g) => self.render_board(g, false),
                 None => self.render_home(),
             },
         }
     }
 
+    fn progress_html(&self) -> String {
+        let pr = &self.progress;
+        let mut s = String::new();
+        if pr.deals.is_empty() && pr.puzzles_tried == 0 {
+            s += r#"<p class="note">Play with the coach on or try a puzzle, and your progress shows up here.</p>"#;
+            return s;
+        }
+        if let Some(last) = pr.deals.last() {
+            let avg = pr.recent_accuracy(10).unwrap_or(0.0);
+            s += &format!(
+                r#"<div class="stats"><div><b>{:.0}%</b><small>last deal</small></div><div><b>{:.0}%</b><small>avg last {}</small></div><div><b>{}/{}</b><small>puzzles</small></div><div><b>{}</b><small>best streak</small></div></div>"#,
+                last.accuracy,
+                avg,
+                pr.deals.len().min(10),
+                pr.puzzles_solved,
+                pr.puzzles_tried,
+                pr.best_streak
+            );
+            s += r#"<div class="spark" title="Accuracy per deal">"#;
+            let k = pr.deals.len().min(20);
+            for d in &pr.deals[pr.deals.len() - k..] {
+                s += &format!(r#"<i style="height:{:.0}%"></i>"#, d.accuracy.clamp(4.0, 100.0));
+            }
+            s += "</div>";
+        } else {
+            s += &format!(
+                r#"<div class="stats"><div><b>{}/{}</b><small>puzzles</small></div><div><b>{}</b><small>streak</small></div><div><b>{}</b><small>best streak</small></div></div>"#,
+                pr.puzzles_solved, pr.puzzles_tried, pr.streak, pr.best_streak
+            );
+        }
+        s
+    }
+
     fn render_home(&self) -> String {
         let mut s = String::new();
-        s += r#"<div class="home"><div class="brand"><div class="logo">♠</div><h1>Seep</h1><p class="sub">Sweep · 4 players · you &amp; your partner vs two CPUs</p></div>"#;
+        s += r#"<div class="home"><div class="brand"><div class="logo">♠&#xFE0E;</div><h1>Sweep</h1><p class="sub">Indian card game · 4 players · you &amp; your partner vs two CPUs</p></div>"#;
+        if let Some(g) = &self.game {
+            if g.phase != Phase::GameOver {
+                s += &format!(
+                    r#"<button class="primary big resume" data-act="open" data-arg="{}">▶ Continue game · Us {} – {} Them</button>"#,
+                    g.id, g.scores[0], g.scores[1]
+                );
+            }
+        }
         s += r#"<section class="panel"><h2>New game</h2>"#;
         let on = |b: bool| if b { " on" } else { "" };
         s += &format!(
-            r#"<div class="row"><span>Opponents</span><div class="seg"><button class="{}" data-act="opt_diff" data-arg="easy">Easy</button><button class="{}" data-act="opt_diff" data-arg="hard">Hard</button></div></div>"#,
+            r#"<div class="row"><span>Opponents</span><div class="seg"><button class="{}" data-act="opt_diff" data-arg="easy">Easy</button><button class="{}" data-act="opt_diff" data-arg="hard">Hard</button><button class="{}" data-act="opt_diff" data-arg="expert">Expert</button></div></div>"#,
             on(self.new_diff == Difficulty::Easy),
-            on(self.new_diff == Difficulty::Hard)
+            on(self.new_diff == Difficulty::Hard),
+            on(self.new_diff == Difficulty::Expert)
         );
         s += &format!(
             r#"<div class="row"><span>Length</span><div class="seg"><button class="{}" data-act="opt_len" data-arg="single">One deal</button><button class="{}" data-act="opt_len" data-arg="bazi">Lead by 100</button></div></div>"#,
             on(self.new_len == Length::Single),
             on(self.new_len == Length::Bazi)
         );
-        s += r#"<p class="note">Your partner always plays on Hard.</p><button class="primary big" data-act="new">Deal cards</button></section>"#;
+        s += &format!(
+            r#"<div class="row"><span>Coach<small class="rowsub">rates &amp; explains your moves</small></span><div class="seg"><button class="{}" data-act="opt_coach" data-arg="on">On</button><button class="{}" data-act="opt_coach" data-arg="off">Off</button></div></div>"#,
+            on(self.new_coach),
+            on(!self.new_coach)
+        );
+        s += r#"<p class="note">Your partner always plays at Expert level.</p><button class="primary big" data-act="new">Deal cards</button></section>"#;
+
+        s += r#"<section class="panel"><h2>Learn</h2>"#;
+        s += &self.progress_html();
+        s += &format!(
+            r#"<div class="learnbtns"><button data-act="learn">📘 Lessons <small>{}/{} done</small></button><button data-act="puzzles">🧩 Puzzles <small>find the best move</small></button></div></section>"#,
+            self.progress.lessons_done.len().min(LESSONS.len()),
+            LESSONS.len()
+        );
 
         s += r#"<section class="panel"><h2>Saved games</h2>"#;
         if self.index.is_empty() {
@@ -541,10 +978,6 @@ impl Ui {
             } else {
                 r#"<span class="tag live">In progress</span>"#
             };
-            let diff = match m.opponents {
-                Difficulty::Easy => "Easy",
-                Difficulty::Hard => "Hard",
-            };
             let len = match m.length {
                 Length::Single => "One deal",
                 Length::Bazi => "Lead by 100",
@@ -557,16 +990,18 @@ impl Ui {
                 continue;
             }
             s += &format!(
-                r#"<div class="saved"><button class="open" data-act="open" data-arg="{id}"><b>Us {a} – {b} Them</b><small>Deal {d} · {diff} · {len}<br>{date}</small></button>{status}<button class="x" data-act="del" data-arg="{id}" aria-label="Delete">✕</button></div>"#,
+                r#"<div class="saved"><button class="open" data-act="open" data-arg="{id}"><b>Us {a} – {b} Them</b><small>Deal {d} · {diff}{coach} · {len}<br>{date}</small></button>{status}<button class="x" data-act="del" data-arg="{id}" aria-label="Delete">✕</button></div>"#,
                 id = m.id,
                 a = m.scores[0],
                 b = m.scores[1],
                 d = m.deal_no,
+                diff = m.opponents.name(),
+                coach = if m.coach { " · coach" } else { "" },
                 date = fmt_date(m.updated_ms),
             );
         }
         s += "</section>";
-        s += r#"<button class="link" data-act="rules">How to play Seep</button>"#;
+        s += r#"<button class="link" data-act="rules">Rules of Sweep</button>"#;
         if !self.storage_ok {
             s += r#"<p class="note warn">This browser blocked saving (private browsing?). Games won't be kept.</p>"#;
         }
@@ -574,52 +1009,115 @@ impl Ui {
         s
     }
 
-    fn render_play(&self, g: &Game) -> String {
+    fn render_learn(&self) -> String {
+        let mut s = String::new();
+        s += r#"<div class="rules"><header class="bar"><button class="ghost" data-act="home">← Home</button><div class="score"><b>Learn</b></div><span></span></header>"#;
+        s += r#"<section class="panel"><h2>Your progress</h2>"#;
+        s += &self.progress_html();
+        s += "</section>";
+        s += r#"<section class="panel"><h2>Lessons</h2><div class="lessons">"#;
+        for (i, l) in LESSONS.iter().enumerate() {
+            let done = self.progress.lessons_done.contains(&(i as u8));
+            s += &format!(
+                r#"<button class="lessonrow{}" data-act="lesson" data-arg="{}"><span class="num">{}</span><span><b>{}</b><small>{}</small></span></button>"#,
+                if done { " done" } else { "" },
+                i,
+                if done { "✓".to_string() } else { (i + 1).to_string() },
+                l.title,
+                l.summary
+            );
+        }
+        s += "</div></section>";
+        s += r#"<section class="panel"><h2>Practice</h2><p class="note">Puzzles are positions from real games where one move is clearly best. Find it, then read why.</p><button class="primary big" data-act="puzzles">🧩 Start puzzles</button>"#;
+        s += r#"<p class="note">Best way to improve: play with the <b>Coach on</b>, read the explanation after each move, use <b>Take back</b> after mistakes, and do a few puzzles every day.</p></section>"#;
+        if self.game.as_ref().map(|g| g.phase != Phase::GameOver).unwrap_or(false) {
+            s += r#"<button class="link" data-act="resume">Back to your game</button>"#;
+        }
+        s += "</div>";
+        s
+    }
+
+    fn render_lesson(&self, i: usize) -> String {
+        let l = &LESSONS[i];
+        let last = i + 1 == LESSONS.len();
+        format!(
+            r#"<div class="rules"><header class="bar"><button class="ghost" data-act="learn">← Lessons</button><div class="score"><b>Lesson {n}</b></div><span></span></header><section class="panel lesson"><h2>{t}</h2>{body}</section><button class="primary big" data-act="lesson_done" data-arg="{i}">{next}</button><button class="link" data-act="puzzles">Practise with puzzles</button></div>"#,
+            n = i + 1,
+            t = l.title,
+            body = rich(l.body),
+            i = i,
+            next = if last { "Done ✓" } else { "Got it — next lesson →" }
+        )
+    }
+
+    fn render_puzzle(&self) -> String {
+        match &self.puzzle {
+            Some(p) => self.render_board(&p.game, true),
+            None => format!(
+                r#"<div class="rules"><header class="bar"><button class="ghost" data-act="learn">← Learn</button><div class="score"><b>Puzzles</b></div><span></span></header><div class="loading small">Finding a good puzzle…<br><small>Playing through practice games to find a position where one move is clearly best.</small></div>{}</div>"#,
+                ""
+            ),
+        }
+    }
+
+    fn render_board(&self, g: &Game, puzzle: bool) -> String {
         let mut s = String::new();
         s += r#"<div class="play">"#;
-        // Top bar
-        s += &format!(
-            r#"<header class="bar"><button class="ghost" data-act="home">☰ Games</button><div class="score"><span class="t0">Us <b>{}</b></span><span class="t1">Them <b>{}</b></span></div><button class="ghost" data-act="rules" aria-label="Rules">?</button></header>"#,
-            g.scores[0], g.scores[1]
-        );
-        let bid = match g.bid {
-            Some(b) => format!(" · {} bid {}", SEAT_NAMES[g.bidder], rank_name(b)),
-            None => String::new(),
-        };
-        let goal = match g.length {
-            Length::Single => "one deal",
-            Length::Bazi => "lead by 100 wins",
-        };
-        s += &format!(
-            r#"<div class="meta">Deal {} · this deal: Us {} · Them {}{} · <span class="goal">{}</span></div>"#,
-            g.deal_no,
-            g.deal_points(0),
-            g.deal_points(1),
-            bid,
-            goal
-        );
+        if puzzle {
+            let p = self.puzzle.as_ref().unwrap();
+            s += &format!(
+                r#"<header class="bar"><button class="ghost" data-act="learn">← Learn</button><div class="score ptitle"><b>🧩 {}</b></div><button class="ghost" data-act="pz_next">Skip</button></header>"#,
+                esc(&p.theme)
+            );
+            s += &format!(
+                r#"<div class="meta">Solved {} of {} · streak {} · best {}</div>"#,
+                self.progress.puzzles_solved,
+                self.progress.puzzles_tried,
+                self.progress.streak,
+                self.progress.best_streak
+            );
+        } else {
+            s += &format!(
+                r#"<header class="bar"><button class="ghost" data-act="home">☰ Menu</button><div class="score"><span class="t0">Us <b>{}</b></span><span class="t1">Them <b>{}</b></span></div><button class="ghost" data-act="rules" aria-label="Rules">?</button></header>"#,
+                g.scores[0], g.scores[1]
+            );
+            let bid = match g.bid {
+                Some(b) => format!(" · {} bid {}", SEAT_NAMES[g.bidder], rank_name(b)),
+                None => String::new(),
+            };
+            let goal = match g.length {
+                Length::Single => "one deal",
+                Length::Bazi => "lead by 100 wins",
+            };
+            s += &format!(
+                r#"<div class="meta">Deal {} · this deal: Us {} · Them {}{} · <span class="goal">{}</span></div>"#,
+                g.deal_no,
+                g.deal_points(0),
+                g.deal_points(1),
+                bid,
+                goal
+            );
+        }
 
         // Other players
         s += r#"<div class="seats">"#;
         for seat in [3usize, 2, 1] {
-            let active = g.actor() == Some(seat);
-            let diff = match g.difficulty_of(seat) {
-                Difficulty::Easy => "Easy",
-                Difficulty::Hard => "Hard",
-            };
+            let active = !puzzle && g.actor() == Some(seat);
             let n = g.hands[seat].len();
             let mut backs = String::new();
             for _ in 0..n.min(12) {
                 backs += r#"<i></i>"#;
             }
             let dealer = if g.dealer == seat { r#"<em class="chip">D</em>"# } else { "" };
+            let diff = if puzzle { "" } else { g.difficulty_of(seat).name() };
             s += &format!(
-                r#"<div class="seat t{}{}"><div class="sn"><b>{}</b>{}</div><small>{} · {} card{}</small><div class="backs">{}</div></div>"#,
+                r#"<div class="seat t{}{}"><div class="sn"><b>{}</b>{}</div><small>{}{}{} card{}</small><div class="backs">{}</div></div>"#,
                 team(seat),
                 if active { " turn" } else { "" },
                 SEAT_NAMES[seat],
                 dealer,
                 diff,
+                if diff.is_empty() { "" } else { " · " },
                 n,
                 if n == 1 { "" } else { "s" },
                 backs
@@ -670,7 +1168,11 @@ impl Ui {
                     String::new()
                 },
                 name = house_name(h.value),
-                lock = if h.fixed { r#" <span class="lock">fixed</span>"# } else { "" },
+                lock = if h.fixed {
+                    r#" <span class="lock">fixed</span>"#
+                } else {
+                    ""
+                },
                 minis = minis,
                 who = format!("{} ({})", SEAT_NAMES[h.owner], owner),
                 pts = points_of(&h.cards),
@@ -689,12 +1191,26 @@ impl Ui {
         }
         s += "</div></div>";
 
+        // Coach panel
+        s += &self.render_coach(g, puzzle);
+
         // Status + actions
         s += r#"<div class="dock">"#;
         let (opts, err) = self.options();
-        let status: String;
+        let mut status = String::new();
         let mut buttons = String::new();
+        let working = self.work != Work::None;
         match g.phase {
+            _ if self.review_open && !puzzle => {
+                status = "Game paused so you can look at the coach's review.".into();
+            }
+            _ if working => {
+                status = match &self.work {
+                    Work::Grade(_) => "Coach is reviewing your move…".into(),
+                    Work::Hint(_) => "Coach is thinking…".into(),
+                    _ => "Thinking…".into(),
+                }
+            }
             Phase::Bidding if g.bidder == 0 => {
                 status = "You're the bidder. Look at your 4 cards and bid the value of one you hold (9, 10, J, Q or K). Your first move must use that value.".into();
                 for b in g.bid_options() {
@@ -704,14 +1220,13 @@ impl Ui {
                         house_label(b)
                     );
                 }
+                if self.hint_text.is_none() {
+                    buttons += r#"<button class="ghost" data-act="hint">💡 Hint</button>"#;
+                }
             }
-            Phase::Bidding => {
-                status = format!("{} is bidding…", SEAT_NAMES[g.bidder]);
-            }
-            Phase::Playing if g.turn == 0 => {
-                if let Some(h) = &self.hint {
-                    status = format!("Hint: {}", h);
-                } else if let Some(m) = &self.msg {
+            Phase::Bidding => status = format!("{} is bidding…", SEAT_NAMES[g.bidder]),
+            Phase::Playing if g.turn == 0 && my_turn => {
+                if let Some(m) = &self.msg {
                     status = m.clone();
                 } else if let Some(e) = &err {
                     status = e.clone();
@@ -725,14 +1240,17 @@ impl Ui {
                         status = "Choose what to do:".into();
                     }
                 } else if g.first_move_pending {
+                    let b = g.bid.unwrap_or(0);
                     status = format!(
                         "Your first move must use your bid ({}): capture with it, build a house of {}, or throw a {}.",
-                        house_label(g.bid.unwrap_or(0)),
-                        g.bid.unwrap_or(0),
-                        house_label(g.bid.unwrap_or(0))
+                        house_label(b),
+                        b,
+                        house_label(b)
                     );
                 } else if g.owns_house(0) {
                     status = "Your turn. You own a house, so you must capture or build (no throwing).".into();
+                } else if puzzle {
+                    status = "Your move. Find the best play for your team.".into();
                 } else {
                     status = "Your turn — tap a card in your hand.".into();
                 }
@@ -746,20 +1264,29 @@ impl Ui {
                 if self.sel_hand.is_some() || !self.sel_loose.is_empty() || !self.sel_houses.is_empty() {
                     buttons += r#"<button data-act="clear">Clear</button>"#;
                 }
-                if self.hint.is_none() {
-                    buttons += r#"<button class="ghost" data-act="hint">💡 Hint</button>"#;
+                let hint_label = match self.hint_level {
+                    0 => Some("💡 Hint"),
+                    1 => Some("💡 Show card"),
+                    2 => Some("💡 Show move"),
+                    _ => None,
+                };
+                if let Some(h) = hint_label {
+                    buttons += &format!(r#"<button class="ghost" data-act="hint">{}</button>"#, h);
                 }
             }
-            Phase::Playing => {
-                status = format!("{} is thinking…", SEAT_NAMES[g.turn]);
-            }
-            _ => status = String::new(),
+            Phase::Playing if g.turn == 0 => {}
+            Phase::Playing => status = format!("{} is thinking…", SEAT_NAMES[g.turn]),
+            _ => {}
         }
-        s += &format!(r#"<div class="status{}">{}</div>"#, if my_turn { " mine" } else { "" }, esc(&status));
+        s += &format!(
+            r#"<div class="status{}">{}</div>"#,
+            if my_turn { " mine" } else { "" },
+            esc(&status)
+        );
         s += &format!(r#"<div class="actions">{}</div>"#, buttons);
 
         // My hand
-        let me_active = g.actor() == Some(0);
+        let me_active = !puzzle && g.actor() == Some(0);
         s += &format!(
             r#"<div class="me t0{}"><b>You</b>{}<small>{} cards</small></div>"#,
             if me_active { " turn" } else { "" },
@@ -772,31 +1299,156 @@ impl Ui {
             s += &card_html(*c, cls, if my_turn { Some("hand") } else { None });
         }
         s += "</div>";
-        s += r#"<div class="foot"><button class="ghost" data-act="log">📜 Move log</button></div>"#;
+        if !puzzle {
+            s += &format!(
+                r#"<div class="foot"><button class="ghost" data-act="log">📜 Move log</button><button class="ghost" data-act="toggle_coach">🎓 Coach: {}</button><button class="ghost" data-act="learn">📘 Learn</button></div>"#,
+                if g.coach { "on" } else { "off" }
+            );
+        }
         s += "</div>"; // dock
 
         // Overlays
-        if self.show_log {
-            s += r#"<div class="overlay"><div class="modal log"><h2>Move log</h2><div class="loglist">"#;
-            for ev in g.log.iter().rev() {
-                let mut minis = String::new();
-                for c in ev.cards.iter().take(14) {
-                    minis += &mini(*c);
+        if !puzzle {
+            if self.show_log {
+                s += r#"<div class="overlay"><div class="modal log"><h2>Move log</h2><div class="loglist">"#;
+                for ev in g.log.iter().rev() {
+                    let mut minis = String::new();
+                    for c in ev.cards.iter().take(14) {
+                        minis += &mini(*c);
+                    }
+                    s += &format!(
+                        r#"<div class="logrow t{}"><span>{}</span><div class="minis">{}</div></div>"#,
+                        team(ev.seat),
+                        esc(&ev.text),
+                        minis
+                    );
                 }
-                s += &format!(
-                    r#"<div class="logrow t{}"><span>{}</span><div class="minis">{}</div></div>"#,
-                    team(ev.seat),
-                    esc(&ev.text),
-                    minis
-                );
+                s += r#"</div><button class="primary" data-act="log">Close</button></div></div>"#;
+            } else if g.phase == Phase::DealOver || g.phase == Phase::GameOver {
+                s += &render_results(g);
             }
-            s += r#"</div><button class="primary" data-act="log">Close</button></div></div>"#;
-        } else if g.phase == Phase::DealOver || g.phase == Phase::GameOver {
-            s += &render_results(g);
         }
         s += "</div>";
         s
     }
+
+    fn render_coach(&self, g: &Game, puzzle: bool) -> String {
+        let mut s = String::new();
+        if puzzle {
+            let p = self.puzzle.as_ref().unwrap();
+            if let Some(r) = &p.review {
+                let solved = matches!(r.grade, Grade::Best | Grade::Excellent);
+                s += &format!(r#"<div class="coach open {}">"#, if solved { "ok" } else { "bad" });
+                s += &format!(
+                    r#"<div class="ch"><span class="badge {}">{}</span><b>{}</b></div>"#,
+                    r.grade.css(),
+                    r.grade.icon(),
+                    if solved { "Solved!" } else { "Not quite" }
+                );
+                s += &review_body(r, true);
+                s += r#"<div class="actions">"#;
+                if solved {
+                    s += r#"<button class="primary" data-act="pz_next">Next puzzle →</button>"#;
+                } else {
+                    s += r#"<button class="primary" data-act="pz_retry">Try again</button><button data-act="pz_answer">Show answer</button><button data-act="pz_next">Next puzzle</button>"#;
+                }
+                s += "</div></div>";
+            } else if let Some(h) = &self.hint_text {
+                s += &format!(
+                    r#"<div class="coach"><div class="ch"><span class="badge g-hint">💡</span><span>{}</span></div></div>"#,
+                    esc(h)
+                );
+            }
+            return s;
+        }
+        if !g.coach {
+            if let Some(h) = &self.hint_text {
+                s += &format!(
+                    r#"<div class="coach"><div class="ch"><span class="badge g-hint">💡</span><span>{}</span></div></div>"#,
+                    esc(h)
+                );
+            }
+            return s;
+        }
+        // Latest review this deal
+        let last = g.reviews.last().filter(|r| r.deal == g.deal_no);
+        if let Some(r) = last {
+            let open = self.review_open || self.review_expanded;
+            s += &format!(r#"<div class="coach{}">"#, if open { " open" } else { "" });
+            s += &format!(
+                r#"<div class="ch"><span class="badge {}">{}</span><b>{}</b><span class="muted">{}</span>{}</div>"#,
+                r.grade.css(),
+                r.grade.icon(),
+                r.grade.label(),
+                esc(&r.played),
+                if self.review_open {
+                    String::new()
+                } else {
+                    format!(
+                        r#"<button class="mini-btn" data-act="why">{}</button>"#,
+                        if open { "Hide" } else { "Why?" }
+                    )
+                }
+            );
+            if open {
+                s += &review_body(r, false);
+            } else if r.grade != Grade::Best && r.grade != Grade::Excellent {
+                s += &format!(r#"<div class="cb">Better: {}</div>"#, esc(&r.best));
+            }
+            if self.review_open {
+                s += r#"<div class="actions"><button class="primary" data-act="takeback">↶ Take back</button><button data-act="continue">Continue</button></div>"#;
+            }
+            s += "</div>";
+        }
+        if let Some(h) = &self.hint_text {
+            s += &format!(
+                r#"<div class="coach"><div class="ch"><span class="badge g-hint">💡</span><span>{}</span></div></div>"#,
+                esc(h)
+            );
+        } else if g.phase == Phase::Playing && g.turn == 0 && last.is_none() && g.reviews.is_empty() {
+            s += r#"<div class="coach"><div class="ch"><span class="badge g-hint">🎓</span><span>Coach is on: after each move you'll see a rating and why. Stuck? Tap 💡 Hint for a nudge, then for more help.</span></div></div>"#;
+        }
+        s
+    }
+}
+
+fn review_body(r: &Review, puzzle: bool) -> String {
+    let mut s = String::new();
+    let is_best = r.grade == Grade::Best;
+    s += &format!(r#"<div class="cb"><b>You played:</b> {}</div>"#, esc(&r.played));
+    if !r.why_played.is_empty() {
+        s += "<ul>";
+        for w in &r.why_played {
+            s += &format!("<li>{}</li>", esc(w));
+        }
+        s += "</ul>";
+    }
+    if !is_best {
+        s += &format!(r#"<div class="cb"><b>Best:</b> {}</div>"#, esc(&r.best));
+        if !r.why_best.is_empty() {
+            s += "<ul>";
+            for w in &r.why_best {
+                s += &format!("<li>{}</li>", esc(w));
+            }
+            s += "</ul>";
+        }
+        s += &format!(
+            r#"<div class="cb muted">Expected result this deal (us minus them): your move {:+.0}, best move {:+.0}. You gave up about {:.0} point{}.</div>"#,
+            r.played_value,
+            r.best_value,
+            r.loss,
+            if r.loss.round() == 1.0 { "" } else { "s" }
+        );
+    } else if !puzzle {
+        s += &format!(
+            r#"<div class="cb muted">Expected result this deal (us minus them): {:+.0}.</div>"#,
+            r.best_value
+        );
+    }
+    if r.hints >= 2 {
+        s += r#"<div class="cb muted">(You used a hint on this one.)</div>"#;
+    }
+    s
 }
 
 fn render_results(g: &Game) -> String {
@@ -816,7 +1468,7 @@ fn render_results(g: &Game) -> String {
         s += &format!(
             r#"<table class="res"><tr><th></th><th class="t0">Us</th><th class="t1">Them</th></tr>
 <tr><td>Card points</td><td>{}</td><td>{}</td></tr>
-<tr><td>Seeps (×50)</td><td>{}</td><td>{}</td></tr>
+<tr><td>Sweeps (×50)</td><td>{}</td><td>{}</td></tr>
 <tr class="sum"><td>This deal</td><td>{}</td><td>{}</td></tr>
 <tr class="sum"><td>Total</td><td>{}</td><td>{}</td></tr></table>"#,
             r.card_points[0],
@@ -828,6 +1480,45 @@ fn render_results(g: &Game) -> String {
             g.scores[0],
             g.scores[1]
         );
+    }
+    if g.coach {
+        if let Some(st) = coach::deal_stat(&g.reviews, g.deal_no, 0.0) {
+            s += &format!(
+                r#"<h3>Your play: {:.0}% accuracy</h3><div class="gradebar">"#,
+                st.accuracy
+            );
+            for (i, gr) in coach::GRADES.iter().enumerate() {
+                if st.counts[i] > 0 {
+                    s += &format!(
+                        r#"<span class="gchip {}">{} {} <b>{}</b></span>"#,
+                        gr.css(),
+                        gr.icon(),
+                        gr.label(),
+                        st.counts[i]
+                    );
+                }
+            }
+            s += "</div>";
+            let bad: Vec<&Review> = g
+                .reviews
+                .iter()
+                .filter(|r| r.deal == g.deal_no && r.grade.is_bad())
+                .collect();
+            if !bad.is_empty() {
+                s += r#"<div class="mistakes"><b>Moves to learn from</b>"#;
+                for r in bad {
+                    s += &format!(
+                        r#"<div class="mrow"><span class="badge {}">{}</span><div>{}<br><small>Better: {} (≈{:.0} pts)</small></div></div>"#,
+                        r.grade.css(),
+                        r.grade.icon(),
+                        esc(&r.played),
+                        esc(&r.best),
+                        r.loss
+                    );
+                }
+                s += "</div>";
+            }
+        }
     }
     if g.length == Length::Bazi {
         let d = g.scores[0] as i64 - g.scores[1] as i64;
@@ -845,7 +1536,7 @@ fn render_results(g: &Game) -> String {
         s += &format!(r#"<p class="note">{}</p>"#, txt);
     }
     if over {
-        s += r#"<div class="actions"><button class="primary" data-act="again">Play again</button><button data-act="home">All games</button></div>"#;
+        s += r#"<div class="actions"><button class="primary" data-act="again">Play again</button><button data-act="puzzles">Puzzles</button><button data-act="home">Menu</button></div>"#;
     } else {
         s += r#"<div class="actions"><button class="primary" data-act="next">Next deal</button><button data-act="log">See moves</button></div>"#;
     }
@@ -853,33 +1544,144 @@ fn render_results(g: &Game) -> String {
     s
 }
 
+/// Play practice deals (all CPUs on Hard) until seat 0 reaches a position where one move is
+/// clearly better than the others; that position becomes the puzzle.
+pub fn gen_puzzle(seed: u64) -> Option<Puzzle> {
+    let mut g = Game::new("puzzle".into(), 0.0, seed, Difficulty::Hard, Length::Single);
+    let mut r = Rng::new(seed ^ 0xA5A5_5A5A_1234_5678);
+    let want_gap = 8.0;
+    loop {
+        match g.phase {
+            Phase::Bidding => {
+                let b = ai::best_bid(&g);
+                g.place_bid(b).ok()?;
+            }
+            Phase::Playing => {
+                let p = g.turn;
+                if p == 0
+                    && !g.first_move_pending
+                    && (2..=10).contains(&g.hands[0].len())
+                    && !g.floor_empty()
+                {
+                    let mut sc = ai::hard_scores(&g, 0);
+                    sc.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap());
+                    let distinct = {
+                        let mut d: Vec<&Move> = vec![];
+                        for (m, _) in &sc {
+                            if !d.iter().any(|x| equivalent(x, m)) {
+                                d.push(m);
+                            }
+                        }
+                        d.len()
+                    };
+                    if distinct >= 3 {
+                        let top = &sc[0];
+                        let second = sc.iter().find(|(m, _)| !equivalent(m, &top.0));
+                        if let Some(sec) = second {
+                            if top.1 - sec.1 >= want_gap {
+                                let a = expert::analyze(&g, 0, &mut r, Budget::quick(), None);
+                                if let Some(ru) = a.runner_up() {
+                                    let theme = puzzle_theme(&g, &a);
+                                    // Sweeps are common; keep only some so other ideas get practice too.
+                                    let skip = theme == "Find the Sweep" && seed % 3 != 0;
+                                    if a.best().value - ru.value >= want_gap && !skip {
+                                        return Some(Puzzle {
+                                            start: g.clone(),
+                                            game: g,
+                                            analysis: a,
+                                            theme,
+                                            review: None,
+                                            counted: false,
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                let m = ai::choose_move(&g, p, Difficulty::Hard, &mut r);
+                g.apply(p, &m).ok()?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+fn puzzle_theme(g: &Game, a: &Analysis) -> String {
+    let best = a.best_move();
+    let mut sim = g.clone();
+    sim.sim = true;
+    sim.apply_unchecked(0, best);
+    if sim.sweeps[0] > g.sweeps[0] {
+        return "Find the Sweep".into();
+    }
+    // Is there a tempting move that hands the next player a Sweep?
+    let (unseen, _) = ai::unseen(g, 0);
+    let bv = a.best().value;
+    for e in &a.evals {
+        if bv - e.value < 25.0 || equivalent(&e.mv, best) {
+            continue;
+        }
+        let mut s2 = g.clone();
+        s2.sim = true;
+        s2.apply_unchecked(0, &e.mv);
+        if coach::sweep_values(&s2)
+            .iter()
+            .any(|&u| unseen[u as usize] > 0)
+        {
+            return "Avoid the Sweep trap".into();
+        }
+    }
+    match best {
+        Move::Capture { house: Some(_), .. } => "Capture the house".into(),
+        Move::Capture { card, loose, .. } => {
+            let mut t = loose.clone();
+            t.push(*card);
+            if points_of(&t) >= 5 {
+                "Grab the points".into()
+            } else {
+                "Keep the table safe".into()
+            }
+        }
+        Move::Build { value, .. } => {
+            if g.house(*value).is_some() {
+                "Protect the house".into()
+            } else {
+                "Build a house".into()
+            }
+        }
+        Move::Raise { .. } => "Steal their house".into(),
+        Move::Throw { .. } => "Play it safe".into(),
+    }
+}
+
 fn render_rules(has_game: bool) -> String {
     let back = if has_game { "Back to game" } else { "Back" };
     format!(
-        r#"<div class="rules"><header class="bar"><button class="ghost" data-act="back">← {back}</button><div class="score"><b>How to play</b></div><span></span></header>
+        r#"<div class="rules"><header class="bar"><button class="ghost" data-act="back">← {back}</button><div class="score"><b>Rules</b></div><span></span></header>
 <section class="panel">
 <h2>Goal</h2>
-<p>You and your partner (top) play against Left and Right. Capture cards that are worth points. Each deal has <b>100 card points</b>, plus <b>50</b> for every <b>Seep</b> (sweep).</p>
+<p>You and your partner (top) play against Left and Right. Capture cards that are worth points. Each deal has <b>100 card points</b>, plus <b>50</b> for every <b>Sweep</b> (clearing the table).</p>
 <h2>Card values</h2>
 <p>A = 1, 2–10 as marked, J = 11, Q = 12, K = 13.</p>
 <h2>Points</h2>
-<ul><li>Every <b>spade</b> is worth its value (A♠ 1 … K♠ 13)</li><li>The other three <b>aces</b>: 1 each</li><li><b>10♦</b>: 6 points</li><li>Point cards show a small gold number in the corner.</li></ul>
+<ul><li>Every <b>spade</b> is worth its value (A♠&#xFE0E; 1 … K♠&#xFE0E; 13)</li><li>The other three <b>aces</b>: 1 each</li><li><b>10♦&#xFE0E;</b>: 6 points</li><li>Point cards show a small gold number in the corner.</li></ul>
 <h2>The deal and the bid</h2>
 <p>The player after the dealer is the <b>bidder</b> and gets 4 cards. They bid a value from 9 to K that they hold (if they have none, the cards are redealt). Four cards are then dealt face up to the table. The bidder's first move must use the bid: capture with that value, build a house of that value, or throw a card of that value. Then everyone is dealt up to 12 cards.</p>
 <h2>On your turn, play one card to:</h2>
 <ul>
 <li><b>Capture</b> – take table cards that equal your card's value, or groups of cards that each add up to it (e.g. a 9 takes 4+5 and another 9). A house of that value can be captured too.</li>
 <li><b>Build a house</b> – add your card to table cards to make a pile worth 9, 10, J, Q or K. You must keep another card of that value in hand to capture it later.</li>
-<li><b>Add to a house</b> (cement) – add cards making the same value to a house; it becomes <b>fixed</b>. Only one house of each value can be on the table.</li>
+<li><b>Add to a house</b> (fix it) – add cards making the same value to a house; it becomes <b>fixed</b>. Only one house of each value can be on the table.</li>
 <li><b>Raise a house</b> – an opponent's unfixed house can be raised to a higher value (up to K) if you hold a card of the new value.</li>
 <li><b>Throw</b> – put your card on the table. You can't throw while you own a house on the table.</li>
 </ul>
-<h2>Seep (sweep)</h2>
-<p>Clearing the whole table in one capture is a Seep, worth 50 points (not on the very last play of a deal).</p>
+<h2>Sweep</h2>
+<p>Clearing the whole table in one capture is a Sweep, worth 50 points (not on the very last play of a deal).</p>
 <h2>End of a deal</h2>
 <p>When all cards are played, cards left on the table go to whoever captured last. Choose a one-deal game, or keep playing until one team leads by 100.</p>
 <h2>Using this app</h2>
-<p>Tap a card in your hand, then tap table cards or a house. Buttons show the moves that are legal; if none are, the message explains why. Tap 💡 Hint to see what a strong player would do. Games save after every move — refresh or close any time and pick up from <b>☰ Games</b>.</p>
+<p>Tap a card in your hand, then tap table cards or a house. Buttons show the moves that are legal; if none are, the message explains why. 💡 Hint gives a nudge, then the card, then the whole move. With the coach on, every move gets a rating and an explanation, and you can take back mistakes. Games save after every move.</p>
 </section><button class="primary big" data-act="back">{back}</button></div>"#,
         back = back
     )
@@ -905,59 +1707,6 @@ fn house_label(v: u8) -> String {
         12 => "Q (12)".into(),
         13 => "K (13)".into(),
         _ => v.to_string(),
-    }
-}
-
-pub fn describe(g: &Game, mv: &Move) -> String {
-    let list = |cs: &[Card]| cs.iter().map(|c| c.label()).collect::<Vec<_>>().join(" ");
-    match mv {
-        Move::Throw { card } => format!("throw {}", card.label()),
-        Move::Capture { card, loose, house } => {
-            let mut parts = vec![];
-            if !loose.is_empty() {
-                parts.push(list(loose));
-            }
-            if let Some(h) = house {
-                parts.push(format!("the house of {}", h));
-            }
-            let sweep = loose.len() == g.loose.len()
-                && g.houses.iter().all(|h| Some(h.value) == *house);
-            format!(
-                "capture {} with {}{}",
-                parts.join(" + "),
-                card.label(),
-                if sweep { " — that's a Seep!" } else { "" }
-            )
-        }
-        Move::Build { card, loose, value } => {
-            if g.house(*value).is_some() {
-                format!(
-                    "add {} {} to the house of {}",
-                    card.label(),
-                    list(loose),
-                    value
-                )
-            } else {
-                format!(
-                    "build a house of {} with {} + {}",
-                    value,
-                    card.label(),
-                    list(loose)
-                )
-            }
-        }
-        Move::Raise {
-            card,
-            loose,
-            from,
-            to,
-        } => format!(
-            "raise the house of {} to {} using {} {}",
-            from,
-            to,
-            card.label(),
-            list(loose)
-        ),
     }
 }
 
@@ -989,7 +1738,7 @@ fn card_html(c: Card, cls: &str, act: Option<&str>) -> String {
     )
 }
 
-fn mini(c: Card) -> String {
+pub fn mini(c: Card) -> String {
     format!(
         r#"<span class="mini{}{}">{}{}</span>"#,
         if c.is_red() { " red" } else { "" },

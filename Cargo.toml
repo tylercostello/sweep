@@ -1,11 +1,13 @@
 [package]
-name = "seep"
+name = "sweep"
 version = "1.0.0"
 edition = "2021"
-description = "Seep (Sweep) - a 4-player Indian card game in Rust + WebAssembly"
+description = "Sweep - a 4-player Indian card game in Rust + WebAssembly"
 license = "MIT"
 
 [lib]
+# Output file is seep.wasm (the GitHub build script expects that name)
+name = "seep"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
