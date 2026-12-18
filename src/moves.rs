@@ -39,7 +39,7 @@ pub fn mask_cards(loose: &[Card], mask: u32) -> Vec<Card> {
 }
 
 /// Best set of disjoint groups of loose cards that each add to `v`.
-/// Maximises points first, then number of cards. Returns the union mask (0 if none).
+/// Maximizes points first, then number of cards. Returns the union mask (0 if none).
 pub fn best_capture_mask(loose: &[Card], v: u8) -> u32 {
     let n = loose.len().min(MAX_LOOSE_FOR_COMBOS);
     let vals: Vec<u8> = loose[..n].iter().map(|c| c.rank()).collect();

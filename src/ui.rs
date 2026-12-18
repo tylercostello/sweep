@@ -1041,7 +1041,7 @@ impl Ui {
         let l = &LESSONS[i];
         let last = i + 1 == LESSONS.len();
         format!(
-            r#"<div class="rules"><header class="bar"><button class="ghost" data-act="learn">← Lessons</button><div class="score"><b>Lesson {n}</b></div><span></span></header><section class="panel lesson"><h2>{t}</h2>{body}</section><button class="primary big" data-act="lesson_done" data-arg="{i}">{next}</button><button class="link" data-act="puzzles">Practise with puzzles</button></div>"#,
+            r#"<div class="rules"><header class="bar"><button class="ghost" data-act="learn">← Lessons</button><div class="score"><b>Lesson {n}</b></div><span></span></header><section class="panel lesson"><h2>{t}</h2>{body}</section><button class="primary big" data-act="lesson_done" data-arg="{i}">{next}</button><button class="link" data-act="puzzles">Practice with puzzles</button></div>"#,
             n = i + 1,
             t = l.title,
             body = rich(l.body),

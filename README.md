@@ -1,6 +1,6 @@
 # Sweep — practice game
 
-A browser version of **Sweep** (also called Seep), the team card game, for practising against the computer.
+A browser version of **Sweep** (also called Seep), the team card game, for practicing against the computer.
 
 - 4 players in 2 teams: **you + your partner** (top, always plays on Hard) vs **Left + Right** (CPU, Easy or Hard)
 - Standard rules: bidding 9–K, houses (build, cement/fix, raise), Sweep = 50, spades / aces / 10♦ = 100 points per deal
