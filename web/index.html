@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Seep">
+  <meta name="theme-color" content="#5d3418">
+  <title>Seep – Sweep card game</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' rx='20' fill='%236e3f1e'/><text x='50' y='72' font-size='64' text-anchor='middle' fill='%23fffdf8'>♠</text></svg>">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <div id="app"><div class="loading">Shuffling…</div></div>
+  <script type="module">
+    // Thin shell: all game logic, CPU players, rendering and saving live in Rust (pkg/seep_bg.wasm).
+    import init, { App } from './pkg/seep.js';
+
+    const root = document.getElementById('app');
+    let app = null;
+    let timer = null;
+
+    function fail(e) {
+      console.error(e);
+      root.innerHTML = '<div class="loading">Something went wrong.<br><small>' +
+        String(e).replace(/</g, '&lt;') + '</small><br><button class="primary" onclick="location.reload()">Reload</button></div>';
+    }
+
+    function draw() {
+      try {
+        root.innerHTML = app.render();
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (app.needs_cpu()) {
+          timer = setTimeout(() => {
+            timer = null;
+            try { app.cpu_step(); draw(); } catch (e) { fail(e); }
+          }, app.cpu_delay());
+        }
+      } catch (e) { fail(e); }
+    }
+
+    root.addEventListener('click', (ev) => {
+      const el = ev.target.closest('[data-act]');
+      if (!el || !app) return;
+      ev.preventDefault();
+      try { app.act(el.dataset.act, el.dataset.arg || ''); } catch (e) { return fail(e); }
+      draw();
+      if (el.dataset.act === 'home' || el.dataset.act === 'rules' || el.dataset.act === 'new') window.scrollTo(0, 0);
+    });
+
+    try {
+      await init();
+      app = new App();
+      draw();
+    } catch (e) { fail(e); }
+  </script>
+</body>
+</html>
