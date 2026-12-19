@@ -122,7 +122,23 @@ pub fn generate(g: &Game, p: usize) -> Vec<Move> {
         }
         // Builds (new house or cementing an existing one)
         for t in 9..=13u8 {
-            if bid.map_or(false, |b| b != t) || !holds_other(c, t) {
+            let team_house = g.house(t).map(|h| team(h.owner) == team(p)).unwrap_or(false);
+            if bid.map_or(false, |b| b != t) {
+                continue;
+            }
+            if !holds_other(c, t) {
+                // Without a capturing card you may only add to your own team's house.
+                if team_house {
+                    for &(m, s) in &subs {
+                        if s as u32 + v as u32 == t as u32 || (v == t && (m == 0 || s == t)) {
+                            out.push(Move::Build {
+                                card: c,
+                                loose: mask_cards(&g.loose, m),
+                                value: t,
+                            });
+                        }
+                    }
+                }
                 continue;
             }
             let existing = g.house(t).is_some();
@@ -179,10 +195,6 @@ pub fn generate(g: &Game, p: usize) -> Vec<Move> {
         }
     }
 
-    let has_other = out.iter().any(|m| !matches!(m, Move::Throw { .. }));
-    if g.owns_house(p) && has_other {
-        out.retain(|m| !matches!(m, Move::Throw { .. }));
-    }
     if out.is_empty() {
         for &c in hand {
             out.push(Move::Throw { card: c });

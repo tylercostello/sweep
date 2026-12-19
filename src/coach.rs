@@ -222,6 +222,13 @@ pub fn reasons(g: &Game, p: usize, mv: &crate::game::Move) -> Vec<String> {
                     value,
                     if theirs { ", and it becomes yours" } else { "" }
                 ));
+                if !theirs && keep.is_empty() {
+                    v.push(format!(
+                        "You don't need a {} for this: it's your team's house, so {} collects it.",
+                        rank_name(*value),
+                        if h.owner == p { "your team" } else { SEAT_NAMES[h.owner] }
+                    ));
+                }
             } else {
                 v.push(format!(
                     "Builds a house of {} from {} + {}. You keep {} to collect it later.",

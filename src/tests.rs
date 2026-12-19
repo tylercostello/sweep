@@ -170,33 +170,39 @@ fn build_needs_capture_card() {
 }
 
 #[test]
-fn cannot_throw_while_owning_house() {
+fn can_throw_while_owning_house() {
     let h = |r| Card::new(1, r);
     let c = |r| Card::new(3, r);
     let mut g = setup(vec![h(4), h(10), h(2)], vec![c(6)]);
-    g.apply(
-        0,
-        &Move::Build {
-            card: h(4),
-            loose: vec![c(6)],
-            value: 10,
-        },
-    )
-    .unwrap();
+    g.apply(0, &Move::Build { card: h(4), loose: vec![c(6)], value: 10 }).unwrap();
     assert_eq!(g.houses.len(), 1);
-    // back to me
     g.turn = 0;
-    assert!(g.validate(0, &Move::Throw { card: h(2) }).is_err());
-    assert!(g
-        .validate(
-            0,
-            &Move::Capture {
-                card: h(10),
-                loose: vec![],
-                house: Some(10)
-            }
-        )
-        .is_ok());
+    assert!(g.validate(0, &Move::Throw { card: h(2) }).is_ok());
+    assert!(generate(&g, 0).iter().any(|m| matches!(m, Move::Throw { .. })));
+}
+
+#[test]
+fn add_to_partners_house_without_the_card() {
+    let s = |r| Card::new(SPADES, r);
+    let d = |r| Card::new(2, r);
+    let c = |r| Card::new(3, r);
+    // Partner (seat 2) owns a house of 12; I hold a 10 but no Q; a 2 is loose on the table.
+    let mut g = setup(vec![s(10), c(5)], vec![d(2)]);
+    g.houses.push(House { value: 12, cards: vec![c(7), d(5)], fixed: false, owner: 2 });
+    let mv = Move::Build { card: s(10), loose: vec![d(2)], value: 12 };
+    assert!(g.validate(0, &mv).is_ok(), "{:?}", g.validate(0, &mv));
+    assert!(generate(&g, 0).iter().any(|m| crate::expert::same_move(m, &mv)));
+    g.apply(0, &mv).unwrap();
+    let h = g.house(12).unwrap();
+    assert!(h.fixed);
+    assert_eq!(h.owner, 2, "stays partner's house since I can't collect it");
+    // An opponent's house still needs the card.
+    let mut g = setup(vec![s(10), c(5)], vec![d(2)]);
+    g.houses.push(House { value: 12, cards: vec![c(7), d(5)], fixed: false, owner: 1 });
+    assert!(g.validate(0, &mv).is_err());
+    // And a brand-new house still needs the card.
+    let g = setup(vec![s(10), c(5)], vec![d(2)]);
+    assert!(g.validate(0, &mv).is_err());
 }
 
 fn drive_ui(coach_on: bool, seed: u64) -> Ui {
@@ -396,4 +402,36 @@ fn expert_beats_hard() {
     }
     println!("expert team won {}/{} deals, avg margin {:.1}", wins, n, margin as f64 / n as f64);
     assert!(wins > n / 2);
+}
+
+#[test]
+fn ai_uses_new_rules() {
+    use Difficulty::*;
+    crate::expert::set_fixed_samples(30);
+    let (mut throw_with_house, mut team_add_no_card) = (0, 0);
+    for seed in 0..30u64 {
+        let mut g = Game::new("t".into(), 0.0, 700 + seed, Easy, Length::Single);
+        while g.phase != Phase::GameOver && g.phase != Phase::DealOver {
+            let p = g.actor().unwrap();
+            let diff = if seed % 2 == 0 { Hard } else { Expert };
+            let mut r = g.rng.clone();
+            if g.phase == Phase::Bidding { let b = ai::choose_bid(&g, diff, &mut r); g.place_bid(b).unwrap(); continue; }
+            let m = ai::choose_move(&g, p, diff, &mut r);
+            g.rng = r;
+            match &m {
+                Move::Throw { .. } if g.owns_house(p) => throw_with_house += 1,
+                Move::Build { card, value, .. } => {
+                    if let Some(h) = g.house(*value) {
+                        if team(h.owner) == team(p) && !g.hands[p].iter().any(|c| c != card && c.rank() == *value) {
+                            team_add_no_card += 1;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            g.apply(p, &m).unwrap();
+        }
+    }
+    println!("in 30 deals: throws while owning a house {}, adds to team house without the card {}", throw_with_house, team_add_no_card);
+    assert!(throw_with_house > 0 && team_add_no_card > 0);
 }

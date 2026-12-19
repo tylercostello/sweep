@@ -58,7 +58,8 @@ pub const LESSONS: &[Lesson] = &[
 <p class="ex">Table: [6D] &nbsp; You hold [4S] and [10C] &nbsp;→&nbsp; play [4S] onto [6D] = <b>house of 10</b>.</p>
 <p>The rule: <b>you must keep a card of the house's value in your hand</b> (here the [10C]) so you can capture it later. You can't build a 10 house without a 10.</p>
 <p>Why build? Houses let you <b>collect points over several turns</b>, and pile up cards so the table is harder to sweep. Later you play the matching card to capture the whole house.</p>
-<p>While you own a house on the table, <b>you're not allowed to throw</b>; you must capture or build. So don't build houses you can't keep track of.</p>
+<p><b>Your partner's houses:</b> you can add to a house your partner (or your team) owns even without holding that value. If your partner built a house of 12, you can add [10C] + [2D] to it with no Q in your hand. It becomes fixed, and your partner still collects it.</p>
+<p>Having a house on the table doesn't stop you throwing; you can still throw a card instead of capturing or building.</p>
 <p>Danger: an opponent holding the same value can capture your house first. The coach tells you how likely that is.</p>
 <div class="tip">Building with a point card ([4S] above) puts its points in the house. Good if you'll collect it; bad if they do.</div>
 "#,

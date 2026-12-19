@@ -1,5 +1,5 @@
 //! Test harness only (not part of the website): runs the real Rust UI natively and serves
-//! web/ plus a stand-in pkg/sweep.js that forwards calls over HTTP. Lets you click through
+//! web/ plus a stand-in pkg/seep.js that forwards calls over HTTP. Lets you click through
 //! the app in a browser without a wasm toolchain:  cargo run --example devserver
 use seep::ui::Ui;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -66,7 +66,7 @@ fn main() {
                 _ => String::new(),
             };
             ("text/plain", out.into_bytes())
-        } else if path == "/pkg/sweep.js" {
+        } else if path == "/pkg/seep.js" {
             ("text/javascript", SHIM.as_bytes().to_vec())
         } else {
             let p = if path == "/" { "/index.html".to_string() } else { path.clone() };

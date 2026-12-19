@@ -655,11 +655,12 @@ impl Ui {
             return 30;
         }
         match &self.game {
-            Some(g) if g.phase == Phase::Bidding => 900,
+            // Leave each move on screen for a couple of seconds before the next player acts.
+            Some(g) if g.phase == Phase::Bidding => 1500,
             Some(g) if g.actor() == Some(0) => 60,
             Some(g) => match g.actor().map(|a| g.difficulty_of(a)) {
-                Some(Difficulty::Expert) => 450,
-                _ => 1000,
+                Some(Difficulty::Expert) => 2000, // plus ~0.5s of thinking
+                _ => 2500,
             },
             None => 30,
         }
@@ -1125,19 +1126,33 @@ impl Ui {
         }
         s += "</div>";
 
-        // Last event banner
-        if let Some(ev) = g.log.last() {
-            let mut minis = String::new();
-            for c in ev.cards.iter().take(14) {
-                minis += &mini(*c);
+        // Recent moves: the latest one large, the two before it smaller, so you can follow play.
+        let shown = if puzzle { 1 } else { 3 };
+        let recent: Vec<&Event> = g.log.iter().rev().take(shown).collect();
+        if !recent.is_empty() {
+            s += r#"<div class="recent">"#;
+            for (k, ev) in recent.iter().enumerate() {
+                let mut minis = String::new();
+                for (i, c) in ev.cards.iter().take(14).enumerate() {
+                    let m = mini(*c);
+                    // The first card is the one played from the hand.
+                    if i == 0 && ev.cards.len() > 1 && !ev.text.contains(" bid ") && !ev.text.contains("took the") {
+                        minis += &m.replacen("class=\"mini", "class=\"mini played", 1);
+                        minis += r#"<span class="arrow">→</span>"#;
+                    } else {
+                        minis += &m;
+                    }
+                }
+                s += &format!(
+                    r#"<div class="banner t{}{}{}"><span>{}</span><div class="minis">{}</div></div>"#,
+                    team(ev.seat),
+                    if ev.sweep { " sweep" } else { "" },
+                    if k == 0 { "" } else { " old" },
+                    esc(&ev.text),
+                    minis
+                );
             }
-            s += &format!(
-                r#"<div class="banner t{}{}"><span>{}</span><div class="minis">{}</div></div>"#,
-                team(ev.seat),
-                if ev.sweep { " sweep" } else { "" },
-                esc(&ev.text),
-                minis
-            );
+            s += "</div>";
         }
 
         // The table
@@ -1247,8 +1262,6 @@ impl Ui {
                         b,
                         house_label(b)
                     );
-                } else if g.owns_house(0) {
-                    status = "Your turn. You own a house, so you must capture or build (no throwing).".into();
                 } else if puzzle {
                     status = "Your move. Find the best play for your team.".into();
                 } else {
@@ -1310,7 +1323,7 @@ impl Ui {
         // Overlays
         if !puzzle {
             if self.show_log {
-                s += r#"<div class="overlay"><div class="modal log"><h2>Move log</h2><div class="loglist">"#;
+                s += r#"<div class="overlay"><div class="modal log"><div class="mhead"><h2>Move log</h2><button class="xbtn" data-act="log" aria-label="Close">✕</button></div><div class="loglist">"#;
                 for ev in g.log.iter().rev() {
                     let mut minis = String::new();
                     for c in ev.cards.iter().take(14) {
@@ -1323,7 +1336,7 @@ impl Ui {
                         minis
                     );
                 }
-                s += r#"</div><button class="primary" data-act="log">Close</button></div></div>"#;
+                s += r#"</div></div></div>"#;
             } else if g.phase == Phase::DealOver || g.phase == Phase::GameOver {
                 s += &render_results(g);
             }
@@ -1671,10 +1684,10 @@ fn render_rules(has_game: bool) -> String {
 <h2>On your turn, play one card to:</h2>
 <ul>
 <li><b>Capture</b> – take table cards that equal your card's value, or groups of cards that each add up to it (e.g. a 9 takes 4+5 and another 9). A house of that value can be captured too.</li>
-<li><b>Build a house</b> – add your card to table cards to make a pile worth 9, 10, J, Q or K. You must keep another card of that value in hand to capture it later.</li>
+<li><b>Build a house</b> – add your card to table cards to make a pile worth 9, 10, J, Q or K. You must keep another card of that value in hand to capture it later. Exception: you can add to your <b>partner's</b> house (or any house your team owns) without holding that value.</li>
 <li><b>Add to a house</b> (fix it) – add cards making the same value to a house; it becomes <b>fixed</b>. Only one house of each value can be on the table.</li>
 <li><b>Raise a house</b> – an opponent's unfixed house can be raised to a higher value (up to K) if you hold a card of the new value.</li>
-<li><b>Throw</b> – put your card on the table. You can't throw while you own a house on the table.</li>
+<li><b>Throw</b> – put your card on the table. You can throw at any time, even while you have a house on the table.</li>
 </ul>
 <h2>Sweep</h2>
 <p>Clearing the whole table in one capture is a Sweep, worth 50 points (not on the very last play of a deal).</p>

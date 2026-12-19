@@ -66,9 +66,9 @@ cd web && python3 -m http.server 8000   # open http://localhost:8000
 - **Values:** A=1, 2–10, J=11, Q=12, K=13. **Points:** spades = face value, other aces = 1, 10♦ = 6 (100 total).
 - **Bid:** the player after the dealer gets 4 cards and bids a value 9–K they hold (redeal if none). 4 cards go face up on the table. Their first move must capture with, build a house of, or throw the bid value. Then everyone gets 12 cards.
 - **Capture** cards equal to your card, or groups adding up to it, and the house of that value.
-- **Build** a house of 9–K only if you keep a card of that value in hand. Adding a matching group **cements (fixes)** it. One house per value.
+- **Build** a house of 9–K only if you keep a card of that value in hand. Adding a matching group **cements (fixes)** it. One house per value. You may add to your **partner's** (your team's) house even without holding its value.
 - **Raise** an opponent's unfixed house to a higher value (≤ K) if you hold that value. You can't raise your own team's house.
-- You **can't throw** a loose card while you own a house on the table.
+- You can **throw** at any time, even while you have a house on the table.
 - **Sweep** (clear the table) = 50, except on the last play. Leftover cards go to the last player to capture.
 
 Play goes counter-clockwise: You → Right → Partner → Left.

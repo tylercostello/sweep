@@ -251,10 +251,12 @@ impl Game {
         self.last_capturer = None;
         self.fresh.clear();
         let text = format!(
-            "Deal {} — {} deals, {} bids",
+            "Deal {} — {} deal{}, {} bid{}",
             self.deal_no,
             SEAT_NAMES[self.dealer],
-            SEAT_NAMES[self.bidder]
+            if self.dealer == 0 { "" } else { "s" },
+            SEAT_NAMES[self.bidder],
+            if self.bidder == 0 { "" } else { "s" }
         );
         self.push_log(self.bidder, text, vec![], false);
     }
@@ -362,12 +364,6 @@ impl Game {
                         ));
                     }
                 }
-                if self.owns_house(p) && self.has_non_throw_move(p) {
-                    return Err(
-                        "You own a house on the table, so you can't throw — capture or build instead"
-                            .into(),
-                    );
-                }
                 Ok(())
             }
             Move::Capture { loose, house, .. } => {
@@ -430,7 +426,9 @@ impl Game {
                         s, t, t
                     ));
                 }
-                if !self.holds_other(p, card, t) {
+                // You may add to your own team's house (e.g. your partner's) without holding its value.
+                let team_house = self.house(t).map(|h| team(h.owner) == team(p)).unwrap_or(false);
+                if !team_house && !self.holds_other(p, card, t) {
                     return Err(format!(
                         "To build a house of {} you must keep another {} in your hand to capture it later",
                         t,
@@ -479,11 +477,6 @@ impl Game {
         }
     }
 
-    fn has_non_throw_move(&self, p: usize) -> bool {
-        crate::moves::generate(self, p)
-            .iter()
-            .any(|m| !matches!(m, Move::Throw { .. }))
-    }
 
     /// Apply a validated move, advance the turn, deal the rest after the first move, end the deal.
     pub fn apply(&mut self, p: usize, mv: &Move) -> Result<(), String> {
@@ -546,15 +539,19 @@ impl Game {
                 loose, value: t, ..
             } => {
                 take_loose(self, loose);
-                let mut cards = loose.clone();
-                cards.push(card);
+                let mut cards = vec![card];
+                cards.extend(loose.iter().copied());
                 let vals: Vec<u8> = cards.iter().map(|c| c.rank()).collect();
                 let groups = group_count(&vals, *t);
                 let text;
+                let i_hold = self.hands[p].iter().any(|c| c.rank() == *t);
                 if let Some(h) = self.houses.iter_mut().find(|h| h.value == *t) {
                     h.cards.extend(cards.iter().copied());
                     h.fixed = true;
-                    h.owner = p;
+                    // Adding to your partner's house without the capturing card leaves it theirs.
+                    if i_hold || team(h.owner) != team(p) {
+                        h.owner = p;
+                    }
                     text = format!("{} added to the house of {} (now fixed)", who, t);
                 } else {
                     self.houses.push(House {
@@ -579,8 +576,8 @@ impl Game {
                 take_loose(self, loose);
                 let i = self.houses.iter().position(|h| h.value == *from).unwrap();
                 let mut h = self.houses.remove(i);
-                let mut added = loose.clone();
-                added.push(card);
+                let mut added = vec![card];
+                added.extend(loose.iter().copied());
                 h.cards.extend(added.iter().copied());
                 let text;
                 if let Some(h2) = self.houses.iter_mut().find(|x| x.value == *to) {

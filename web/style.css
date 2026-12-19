@@ -294,3 +294,23 @@ h1 { margin: 10px 0 2px; font-size: 34px; letter-spacing: .5px; }
 .coach .ch > span:not(.badge) { flex: 1 1 200px; min-width: 0; }
 .coach .ch > b { flex: none; }
 .ptitle b { font-size: 16px; text-align: center; }
+
+/* recent moves */
+.recent { margin: 8px 0; display: flex; flex-direction: column; gap: 4px; }
+.recent .banner { margin: 0; }
+.recent .banner.old { min-height: 0; padding: 3px 10px; font-size: 12.5px; opacity: .62; border-left-width: 3px; }
+.recent .banner.old .mini { font-size: 11.5px; padding: 0 3px; }
+.mini.played { outline: 2px solid var(--gold); outline-offset: 1px; }
+.arrow { opacity: .8; margin: 0 1px; }
+
+/* move log header with close X that stays visible while scrolling */
+.modal.log { padding-top: 0; }
+.mhead {
+  position: sticky; top: 0; z-index: 2; display: flex; align-items: center; justify-content: center;
+  padding: 14px 0 10px; margin-bottom: 4px; background: #4a2a13;
+}
+.mhead h2 { margin: 0; }
+.xbtn {
+  position: absolute; right: -6px; top: 8px; width: 38px; height: 38px; padding: 0; border-radius: 19px;
+  font-size: 18px; line-height: 38px; background: rgba(255, 255, 255, .16);
+}
